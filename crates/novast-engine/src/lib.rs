@@ -12,6 +12,7 @@ pub mod git;
 pub mod index;
 pub mod knapsack;
 pub mod lang;
+pub mod model;
 pub mod parse;
 pub mod rank;
 pub mod tokens;

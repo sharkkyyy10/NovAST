@@ -57,6 +57,24 @@ Line masks over the original text; each hidden run becomes a single `⋮` line. 
 
 Edits resolve symbols by qualified name, or by bare name when unique, against a fresh parse of the current file. They become byte splices, which are checked for overlap and applied in reverse order. The result is re-parsed: if the ERROR/MISSING node count rises, the batch is rejected with locations and source lines, and nothing is written. Indentation is re-applied from the target's line. Writes go to a temp file in the same directory and are renamed into place, keeping permissions.
 
+## Model (`model.rs`, `prior.rs`)
+
+`prepare` computes 21 features per candidate. Logistic regression (L2, full-batch Adam, unweighted so outputs stay probabilities) fits two heads on labeled candidates from history replay: *need* (the commit changed it, or used its name) and *edit* (the commit changed it). Training then:
+
+1. picks `edit_weight` (full-body value = P(need) + w·P(edit)) by the benchmark objective;
+2. sets `values` only if learned values beat rank scores by more than 0.005 on the training commits;
+3. fits a linear calibration of expected coverage against per-case recall at 1k/2k/4k/8k.
+
+Expected coverage = calibrate( Σ P(need) over shown or already-seen candidates / (Σ P(need) over all candidates + `outside`) ), where `outside` is the mean count of needs that had no candidate. `prior.rs` holds the weights trained by `novast train` on four repositories.
+
+## Sessions
+
+Each `Included` carries an FNV hash of the definition's text. A session (MCP server state, or `--session` file) remembers full-body items. Later requests drop candidates whose hash matches, count their probability mass as covered, reserve room for a one-line note listing them, and repack the freed budget.
+
+## Drift (`weave::drift`)
+
+For each changed file, functions and types are compared before and after by qualified name. The signature is the rows from the declaration up to the body, with whitespace normalized. A changed or missing signature with callers (`Index::callers`) in files outside the batch becomes a `Drift`. The edit loop sends it back once, asking for the complete array including caller updates, or `[]`.
+
 ## Bench (`bench.rs`)
 
 For each recent commit that touches at most 12 source files:
@@ -68,4 +86,4 @@ For each recent commit that touches at most 12 source files:
    - *used*: names in added lines that resolve to existing definitions and that the target's own text does not already show.
 4. Co-change is computed only from commits older than the one being replayed, so the future never leaks in.
 
-`--tune` runs coordinate descent over six weights on even-numbered cases, and reports the objective on odd-numbered ones.
+`--tune` runs coordinate descent over seven weights on even-numbered cases, keeping them only if odd-numbered (held-out) cases do not get worse. It then trains the model on the even cases and keeps it only if it is at least as good as the prior on held-out cases. `--sessions` replays multi-hunk commits as one request per hunk, with and without delta. `novast train` pools cases from several repositories into one model.

@@ -69,4 +69,10 @@ fn replay_finds_needs_and_scores_methods() {
     let novast = scores.iter().find(|s| s.method == "novast").unwrap();
     assert!((novast.recall - 1.0).abs() < 1e-9, "everything fits in 2000 tokens: {novast:?}");
     assert!(novast.max_tokens <= 2000);
+    // Training on replayed commits yields a valid model, and sessions replay.
+    let mut cases = cases;
+    let m = bench::train_cases(&mut cases, &[0]);
+    assert!(m.is_valid() && m.trained_on > 0);
+    let s = bench::sessions(&cases, 2000);
+    assert!(s.recall_delta >= s.recall_plain - 1e-9);
 }

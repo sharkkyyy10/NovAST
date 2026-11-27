@@ -48,8 +48,10 @@ pub struct Index {
     pub by_path: HashMap<String, u32>,
     /// name -> symbols defining it
     pub defs: HashMap<String, Vec<SymId>>,
-    /// name -> symbols referencing it
+    /// name -> symbols referencing it bare (`name`)
     pub referrers: HashMap<String, Vec<SymId>>,
+    /// name -> symbols referencing it as a member (`x.name`)
+    pub member_referrers: HashMap<String, Vec<SymId>>,
 }
 
 impl Index {
@@ -62,7 +64,10 @@ impl Index {
                 let id = (fi as u32, si as u32);
                 ix.defs.entry(s.name.clone()).or_default().push(id);
                 for r in &s.refs {
-                    ix.referrers.entry(r.clone()).or_default().push(id);
+                    match r.strip_prefix('.') {
+                        Some(base) => ix.member_referrers.entry(base.to_string()).or_default().push(id),
+                        None => ix.referrers.entry(r.clone()).or_default().push(id),
+                    }
                 }
             }
         }
@@ -75,6 +80,37 @@ impl Index {
 
     pub fn file(&self, id: SymId) -> &FileIndex {
         &self.files[id.0 as usize]
+    }
+
+    /// Definitions a stored ref can point to, with a link weight. Member refs (`.name`)
+    /// reach members fully and free definitions at `free_weight` (module-qualified calls
+    /// like `utils.load()` are member syntax too).
+    pub fn targets(&self, r: &str, free_weight: f64) -> Vec<(SymId, f64)> {
+        let (base, member) = crate::parse::ref_base(r);
+        let Some(d) = self.defs.get(base) else { return Vec::new() };
+        d.iter()
+            .map(|&id| (id, if member && self.sym(id).parent.is_none() { free_weight } else { 1.0 }))
+            .filter(|(_, w)| *w > 0.0)
+            .collect()
+    }
+
+    /// Symbols that may reference `id`, with a link weight: bare refs fully; member refs
+    /// fully when `id` is a member, at `free_weight` otherwise (`utils.load()` → `load`).
+    pub fn callers(&self, id: SymId, free_weight: f64) -> Vec<(SymId, f64)> {
+        let s = self.sym(id);
+        let bare = self.referrers.get(&s.name).map(|v| v.as_slice()).unwrap_or(&[]);
+        let mw = if s.parent.is_some() { 1.0 } else { free_weight };
+        let member = if mw > 0.0 { self.member_referrers.get(&s.name).map(|v| v.as_slice()).unwrap_or(&[]) } else { &[] };
+        let mut out = Vec::with_capacity(bare.len() + member.len());
+        out.extend(bare.iter().map(|&r| (r, 1.0)));
+        if member.is_empty() {
+            return out;
+        }
+        out.extend(member.iter().map(|&r| (r, mw)));
+        // A definition using both `x` and `.x` is linked once, at the higher weight.
+        out.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
+        out.dedup_by_key(|x| x.0);
+        out
     }
 
     pub fn symbol_count(&self) -> usize {
@@ -114,7 +150,7 @@ struct Cache {
     entries: HashMap<String, CacheEntry>,
 }
 
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 7;
 
 pub fn rel_path(root: &Path, p: &Path) -> String {
     let r = p.strip_prefix(root).unwrap_or(p);

@@ -20,8 +20,15 @@ fn tools() -> Value {
                 "file": {"type": "string", "description": "Path relative to the workspace root (or absolute)"},
                 "line": {"type": "integer", "minimum": 1, "description": "1-based cursor line"},
                 "budget": {"type": "integer", "minimum": 200, "default": 4000, "description": "Token budget"},
-                "map_ratio": {"type": "number", "minimum": 0, "maximum": 0.9, "default": 0, "description": "Share of the budget for a cursor-independent repo map placed first (cache-friendly)"}
+                "map_ratio": {"type": "number", "minimum": 0, "maximum": 0.9, "default": 0, "description": "Share of the budget for a cursor-independent repo map placed first (cache-friendly)"},
+                "coverage": {"type": "number", "minimum": 0, "maximum": 1, "description": "Use the smallest budget (up to `budget`) whose expected coverage reaches this"},
+                "delta": {"type": "boolean", "default": true, "description": "Skip definitions already sent in full earlier in this session and unchanged since"}
             }, "required": ["file", "line"]}
+        },
+        {
+            "name": "novast_reset",
+            "description": "Forget what this session has already sent (use after the conversation context was cleared).",
+            "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "novast_map",
@@ -58,7 +65,9 @@ fn arg_str<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
     a.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing string argument `{k}`"))
 }
 
-fn call(ws: &mut Workspace, name: &str, args: &Value) -> Result<String, String> {
+type Seen = std::collections::HashMap<(String, String), u64>;
+
+fn call(ws: &mut Workspace, seen: &mut Seen, name: &str, args: &Value) -> Result<String, String> {
     ws.refresh().map_err(|e| e.to_string())?;
     match name {
         "novast_context" => {
@@ -66,8 +75,22 @@ fn call(ws: &mut Workspace, name: &str, args: &Value) -> Result<String, String> 
             let line = args.get("line").and_then(Value::as_u64).ok_or("missing integer argument `line`")? as u32;
             let mut req = Request::new(file, line, args.get("budget").and_then(Value::as_u64).unwrap_or(4000) as u32);
             req.map_ratio = args.get("map_ratio").and_then(Value::as_f64).unwrap_or(0.0);
+            req.coverage = args.get("coverage").and_then(Value::as_f64);
+            let delta = args.get("delta").and_then(Value::as_bool).unwrap_or(true);
+            if delta {
+                req.seen = seen.clone();
+            }
             let c = context::build(ws, &req).map_err(|e| e.to_string())?;
-            Ok(c.text)
+            if delta {
+                context::remember(seen, &c);
+            }
+            let cov = c.coverage.map(|x| format!(", ~{:.0}% expected coverage", x * 100.0)).unwrap_or_default();
+            Ok(format!("{}\n[{} / {} tokens{cov}]", c.text.trim_end(), c.tokens, c.budget))
+        }
+        "novast_reset" => {
+            let n = seen.len();
+            seen.clear();
+            Ok(format!("forgot {n} definitions"))
         }
         "novast_map" => {
             let c = context::map(ws, args.get("budget").and_then(Value::as_u64).unwrap_or(2000) as u32).map_err(|e| e.to_string())?;
@@ -87,6 +110,7 @@ fn call(ws: &mut Workspace, name: &str, args: &Value) -> Result<String, String> 
                 serde_json::from_value(args.get("edits").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid edits: {e}"))?;
             let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
             let changes = weave::plan(ws, &edits).map_err(|e| e.to_string())?;
+            let drift = weave::drift(ws, &changes);
             if !dry {
                 weave::write(ws, &changes).map_err(|e| e.to_string())?;
             }
@@ -96,6 +120,9 @@ fn call(ws: &mut Workspace, name: &str, args: &Value) -> Result<String, String> 
             }
             if out.is_empty() {
                 out.push_str("no changes");
+            }
+            for d in &drift {
+                out.push_str(&format!("\nwarning: {d}"));
             }
             Ok(if dry { format!("dry run, nothing written\n{out}") } else { out })
         }
@@ -114,6 +141,7 @@ fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>)
 
 pub fn serve(root: &Path) -> Result<()> {
     let mut ws = Workspace::open(root, true)?;
+    let mut seen = Seen::new();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -143,7 +171,7 @@ pub fn serve(root: &Path) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match call(&mut ws, name, &args) {
+                Ok(match call(&mut ws, &mut seen, name, &args) {
                     Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                     Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
                 })

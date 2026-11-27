@@ -16,6 +16,7 @@ use crate::context::{self, Mode, Request};
 use crate::git::{self, History};
 use crate::index::{index_one, Index, MemSource, MAX_FILE_BYTES};
 use crate::lang::{Lang, SymKind};
+use crate::model::{self, Model, Sample};
 use crate::parse::FileIndex;
 use crate::workspace::{Workspace, HISTORY_COMMITS};
 use anyhow::{bail, Result};
@@ -42,6 +43,8 @@ pub struct Case {
     pub commit: String,
     pub file: String,
     pub line: u32,
+    /// Start line of every hunk in the target file (an agent's sequence of visits).
+    pub visits: Vec<u32>,
     pub target: Option<String>,
     pub modified: Vec<(String, String)>,
     pub used: Vec<String>,
@@ -58,6 +61,8 @@ pub struct Score {
     pub mean_tokens: f64,
     pub max_tokens: u32,
     pub mean_ms: f64,
+    /// Mean coverage the model predicted; compare with `recall` to check calibration.
+    pub mean_coverage: Option<f64>,
     pub needs: usize,
 }
 
@@ -263,8 +268,11 @@ pub fn collect(root: &Path, opts: &Options, config: &Config) -> Result<Vec<Case>
             continue;
         }
         let file = target_diff.path.clone();
+        let mut visits: Vec<u32> = target_diff.hunks.iter().map(|h| h.old_start.max(1)).collect();
+        visits.dedup();
+        visits.truncate(5);
         let ws = Workspace::from_parts(top.clone(), index, Arc::new(src), config.clone(), history.clone());
-        cases.push(Case { commit: commit.clone(), file, line, target: target_qual, modified, used, position: pos + 1, ws });
+        cases.push(Case { commit: commit.clone(), file, line, visits, target: target_qual, modified, used, position: pos + 1, ws });
     }
     Ok(cases)
 }
@@ -275,6 +283,7 @@ struct Shown {
     names: HashSet<String>,
     tokens: u32,
     ms: f64,
+    coverage: Option<f64>,
 }
 
 fn score_case(case: &Case, shown: &Shown) -> (usize, usize, usize, usize) {
@@ -296,9 +305,10 @@ fn score_case(case: &Case, shown: &Shown) -> (usize, usize, usize, usize) {
     (covered, case.modified.len() + case.used.len(), edit_full, case.modified.len())
 }
 
-fn run_novast(case: &Case, budget: u32) -> Option<Shown> {
+fn run_novast(case: &Case, budget: u32, learned: Option<bool>) -> Option<Shown> {
     let mut req = Request::new(case.file.clone(), case.line, budget);
     req.history_from = case.position;
+    req.learned_values = learned;
     let t = std::time::Instant::now();
     let ctx = context::build(&case.ws, &req).ok()?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -308,7 +318,7 @@ fn run_novast(case: &Case, budget: u32) -> Option<Shown> {
         syms.insert((i.file.clone(), i.symbol.clone()), i.mode);
         names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
     }
-    Some(Shown { syms, names, tokens: ctx.tokens, ms })
+    Some(Shown { syms, names, tokens: ctx.tokens, ms, coverage: ctx.coverage })
 }
 
 /// Baseline: raw text of the target file, centered on the cursor, until the budget.
@@ -346,7 +356,7 @@ fn run_window(case: &Case, budget: u32) -> Option<Shown> {
             names.insert(s.name.clone());
         }
     }
-    Some(Shown { syms, names, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0 })
+    Some(Shown { syms, names, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0, coverage: None })
 }
 
 /// Baseline: skeletons of the target file and its directory siblings until the budget.
@@ -372,24 +382,29 @@ fn run_skeleton(case: &Case, budget: u32) -> Option<Shown> {
             names.insert(s.name.clone());
         }
     }
-    Some(Shown { syms, names, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0 })
+    Some(Shown { syms, names, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0, coverage: None })
 }
+
+/// (covered, needs, edits shown full, edits, tokens, ms, predicted coverage)
+type Row = (usize, usize, usize, usize, u32, f64, Option<f64>);
 
 pub fn evaluate(cases: &[Case], budgets: &[u32], methods: &[&str]) -> Vec<Score> {
     let mut scores = Vec::new();
     for &m in methods {
         for &b in budgets {
-            let results: Vec<(usize, usize, usize, usize, u32, f64)> = cases
+            let results: Vec<Row> = cases
                 .par_iter()
                 .filter_map(|c| {
                     let shown = match m {
-                        "novast" => run_novast(c, b),
+                        "novast" => run_novast(c, b, None),
+                        "learned" => run_novast(c, b, Some(true)),
+                        "ppr" => run_novast(c, b, Some(false)),
                         "window" => run_window(c, b),
                         "skeleton" => run_skeleton(c, b),
                         _ => None,
                     }?;
                     let (cov, need, ef, en) = score_case(c, &shown);
-                    Some((cov, need, ef, en, shown.tokens, shown.ms))
+                    Some((cov, need, ef, en, shown.tokens, shown.ms, shown.coverage))
                 })
                 .collect();
             let n = results.len().max(1) as f64;
@@ -405,6 +420,14 @@ pub fn evaluate(cases: &[Case], budgets: &[u32], methods: &[&str]) -> Vec<Score>
                 mean_tokens: results.iter().map(|r| r.4 as f64).sum::<f64>() / n,
                 max_tokens: results.iter().map(|r| r.4).max().unwrap_or(0),
                 mean_ms: results.iter().map(|r| r.5).sum::<f64>() / n,
+                mean_coverage: {
+                    let c: Vec<f64> = results.iter().filter_map(|r| r.6).collect();
+                    if c.is_empty() {
+                        None
+                    } else {
+                        Some(c.iter().sum::<f64>() / c.len() as f64)
+                    }
+                },
                 needs: need,
             });
         }
@@ -417,7 +440,7 @@ pub fn run(root: &Path, opts: &Options, config: &Config) -> Result<Report> {
     if cases.is_empty() {
         bail!("no usable commits: need commits that modify existing source files in a supported language");
     }
-    let scores = evaluate(&cases, &opts.budgets, &["novast", "skeleton", "window"]);
+    let scores = evaluate(&cases, &opts.budgets, &["novast", "learned", "ppr", "skeleton", "window"]);
     Ok(Report {
         repo: root.display().to_string(),
         cases: cases.len(),
@@ -436,13 +459,23 @@ pub struct TuneResult {
     pub train_after: f64,
     pub holdout_before: f64,
     pub holdout_after: f64,
+    /// Held-out objective when the learned model (fit on the fit set) values candidates.
+    pub holdout_learned: f64,
+    /// Held-out objective with the model the configuration started with.
+    pub holdout_prior: f64,
+    /// Held-out calibration at `budget`: mean predicted coverage vs measured recall.
+    pub holdout_predicted: f64,
+    pub holdout_recall: f64,
+    /// Whether the kept model packs by learned values.
+    pub learned_values: bool,
     pub config: Config,
     pub trials: usize,
 }
 
-fn objective(cases: &[&Case], budget: u32) -> f64 {
+fn objective(cases: &[&Case], budget: u32, learned: Option<bool>) -> f64 {
     let (mut cov, mut need, mut ef, mut en) = (0usize, 0usize, 0usize, 0usize);
-    let r: Vec<(usize, usize, usize, usize)> = cases.par_iter().filter_map(|c| run_novast(c, budget).map(|s| score_case(c, &s))).collect();
+    let r: Vec<(usize, usize, usize, usize)> =
+        cases.par_iter().filter_map(|c| run_novast(c, budget, learned).map(|s| score_case(c, &s))).collect();
     for x in r {
         cov += x.0;
         need += x.1;
@@ -464,7 +497,8 @@ fn set(cases: &mut [Case], cfg: &Config) {
 /// the held-out rest so the reported gain is not measured on the data it was fit to.
 pub fn tune(cases: &mut [Case], base: &Config, budget: u32) -> TuneResult {
     type Knob = (&'static str, &'static [f64], fn(&mut Config, f64));
-    let knobs: [Knob; 6] = [
+    let knobs: [Knob; 7] = [
+        ("member_to_free", &[0.25, 0.5, 1.0], |c, v| c.rank.member_to_free = v),
         ("cochange_share", &[0.0, 0.1, 0.2, 0.35], |c, v| c.rank.cochange_share = v),
         ("reverse", &[0.1, 0.25, 0.5, 1.0], |c, v| c.rank.reverse = v),
         ("file_share", &[0.05, 0.15, 0.3, 0.45], |c, v| c.rank.file_share = v),
@@ -475,7 +509,7 @@ pub fn tune(cases: &mut [Case], base: &Config, budget: u32) -> TuneResult {
     let score = |cases: &mut [Case], cfg: &Config, train: bool| -> f64 {
         set(cases, cfg);
         let pick: Vec<&Case> = cases.iter().enumerate().filter(|(i, _)| (i % 2 == 0) == train).map(|(_, c)| c).collect();
-        objective(&pick, budget)
+        objective(&pick, budget, Some(false))
     };
     let train_before = score(cases, base, true);
     let holdout_before = score(cases, base, false);
@@ -502,9 +536,49 @@ pub fn tune(cases: &mut [Case], base: &Config, budget: u32) -> TuneResult {
             break;
         }
     }
-    let holdout_after = score(cases, &best.1, false);
+    let mut holdout_after = score(cases, &best.1, false);
+    // Guard against overfitting the fit set: keep the starting weights unless the
+    // tuned ones are at least as good on the held-out commits.
+    if holdout_after + 1e-9 < holdout_before {
+        best = (train_before, base.clone());
+        holdout_after = holdout_before;
+    }
     set(cases, &best.1);
+    let holdout: Vec<&Case> = cases.iter().enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, c)| c).collect();
+    let holdout_prior = objective(&holdout, budget, None);
+    let fit_idx: Vec<usize> = (0..cases.len()).filter(|i| i % 2 == 0).collect();
+    let model = train_cases(cases, &fit_idx);
+    let mut cfg = best.1.clone();
+    cfg.model = model;
+    set(cases, &cfg);
+    let holdout: Vec<&Case> = cases.iter().enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, c)| c).collect();
+    let holdout_learned = objective(&holdout, budget, None);
+    // A repo-specific model is kept only if it does at least as well as the prior on held-out commits.
+    if holdout_learned + 1e-9 < holdout_prior {
+        cfg.model = base.model.clone();
+        set(cases, &cfg);
+    }
+    let holdout: Vec<&Case> = cases.iter().enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, c)| c).collect();
+    let (mut pred, mut npred, mut cov, mut need) = (0.0, 0usize, 0usize, 0usize);
+    for c in &holdout {
+        if let Some(sh) = run_novast(c, budget, None) {
+            let (cv, nd, _, _) = score_case(c, &sh);
+            cov += cv;
+            need += nd;
+            if let Some(p) = sh.coverage {
+                pred += p;
+                npred += 1;
+            }
+        }
+    }
+    let holdout_predicted = if npred > 0 { pred / npred as f64 } else { 0.0 };
+    let holdout_recall = if need > 0 { cov as f64 / need as f64 } else { 0.0 };
+    let learned_values = cfg.model.values;
+    let best = (best.0, cfg);
     TuneResult {
+        holdout_predicted,
+        holdout_recall,
+        learned_values,
         budget,
         train_cases: cases.len().div_ceil(2),
         holdout_cases: cases.len() / 2,
@@ -512,7 +586,206 @@ pub fn tune(cases: &mut [Case], base: &Config, budget: u32) -> TuneResult {
         train_after: best.0,
         holdout_before,
         holdout_after,
+        holdout_learned,
+        holdout_prior,
         config: best.1,
         trials,
+    }
+}
+
+/// Labeled training rows for one replayed commit, and how many needs had no candidate.
+pub fn samples(case: &Case) -> (Vec<Sample>, usize) {
+    let mut req = Request::new(case.file.clone(), case.line, 4000);
+    req.history_from = case.position;
+    let Ok(prep) = context::prepare(&case.ws, &req) else { return (Vec::new(), 0) };
+    let ix = &case.ws.index;
+    let modified: HashSet<(String, String)> = case.modified.iter().cloned().collect();
+    let used: HashSet<&str> = case.used.iter().map(String::as_str).collect();
+    let mut hit_mod: HashSet<(String, String)> = HashSet::new();
+    let mut hit_used: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(prep.scored.len());
+    for (i, &(id, _)) in prep.scored.iter().enumerate() {
+        let s = ix.sym(id);
+        let key = (ix.file(id).path.clone(), s.qual.clone());
+        let edit = modified.contains(&key);
+        let by_name = used.contains(s.name.as_str());
+        if edit {
+            hit_mod.insert(key);
+        }
+        if by_name {
+            hit_used.insert(s.name.clone());
+        }
+        out.push(Sample { x: prep.features[i], need: edit || by_name, edit });
+    }
+    let outside = (case.modified.len() - hit_mod.len()) + (case.used.len() - hit_used.len());
+    (out, outside)
+}
+
+/// Fit the relevance model on replayed commits: weights, then the full-body value,
+/// then a linear calibration of predicted coverage against measured recall.
+pub fn train_cases(cases: &mut [Case], idx: &[usize]) -> Model {
+    let parts: Vec<(Vec<Sample>, usize)> = idx.par_iter().map(|&i| samples(&cases[i])).collect();
+    let n = parts.len().max(1) as f64;
+    let outside = parts.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+    let all: Vec<Sample> = parts.into_iter().flat_map(|p| p.0).collect();
+    let mut m = model::train(&all, outside);
+    finish_model(cases, idx, &mut m);
+    m
+}
+
+fn with_model(cases: &mut [Case], m: &Model) {
+    for c in cases.iter_mut() {
+        c.ws.config.model = m.clone();
+    }
+}
+
+/// Choose `edit_weight` and whether learned values beat rank scores (by the benchmark
+/// objective on the training commits), then fit coverage calibration for that mode.
+fn finish_model(cases: &mut [Case], idx: &[usize], m: &mut Model) {
+    let rank_only = {
+        with_model(cases, m);
+        let pick: Vec<&Case> = idx.iter().map(|&i| &cases[i]).collect();
+        objective(&pick, 4000, Some(false))
+    };
+    let mut best = (f64::MIN, m.edit_weight);
+    for w in [0.5, 1.0, 2.0, 4.0, 8.0, 16.0] {
+        m.edit_weight = w;
+        with_model(cases, m);
+        let pick: Vec<&Case> = idx.iter().map(|&i| &cases[i]).collect();
+        let v = objective(&pick, 4000, Some(true));
+        if v > best.0 {
+            best = (v, w);
+        }
+    }
+    m.edit_weight = best.1;
+    m.values = best.0 > rank_only + 0.005;
+    m.coverage_scale = 1.0;
+    m.coverage_bias = 0.0;
+    with_model(cases, m);
+    // Least squares: per-case recall ≈ a · predicted + b, over several budgets.
+    let pts: Vec<(f64, f64)> = idx
+        .par_iter()
+        .flat_map_iter(|&i| {
+            let c = &cases[i];
+            [1000u32, 2000, 4000, 8000].into_iter().filter_map(move |b| {
+                let shown = run_novast(c, b, None)?;
+                let (cov, need, _, _) = score_case(c, &shown);
+                Some((shown.coverage?, cov as f64 / need.max(1) as f64))
+            })
+        })
+        .collect();
+    if pts.len() > 8 {
+        let n = pts.len() as f64;
+        let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+        let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+        let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        if sxx > 1e-9 {
+            m.coverage_scale = sxy / sxx;
+            m.coverage_bias = my - m.coverage_scale * mx;
+        }
+    }
+    with_model(cases, m);
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TrainReport {
+    pub repos: Vec<String>,
+    pub cases: usize,
+    pub samples: usize,
+    pub positives: usize,
+    pub log_loss_need: f64,
+    pub log_loss_base: f64,
+    pub model: Model,
+}
+
+/// Train one model across several repositories (an organization-wide prior).
+pub fn train_repos(roots: &[PathBuf], opts: &Options, config: &Config) -> Result<TrainReport> {
+    let mut all_cases = Vec::new();
+    let mut names = Vec::new();
+    for r in roots {
+        let cases = collect(r, opts, config)?;
+        names.push(format!("{} ({} commits)", r.display(), cases.len()));
+        all_cases.extend(cases);
+    }
+    if all_cases.is_empty() {
+        bail!("no usable commits in the given repositories");
+    }
+    let idx: Vec<usize> = (0..all_cases.len()).collect();
+    let parts: Vec<(Vec<Sample>, usize)> = idx.par_iter().map(|&i| samples(&all_cases[i])).collect();
+    let all: Vec<Sample> = parts.into_iter().flat_map(|p| p.0).collect();
+    let m = train_cases(&mut all_cases, &idx);
+    let positives = all.iter().filter(|s| s.need).count();
+    let rate = positives as f64 / all.len().max(1) as f64;
+    let mut base = vec![0.0; model::NF];
+    base[0] = (rate.max(1e-6) / (1.0 - rate).max(1e-6)).ln();
+    Ok(TrainReport {
+        repos: names,
+        cases: all_cases.len(),
+        samples: all.len(),
+        positives,
+        log_loss_need: model::log_loss(&m.need, &all, |s| s.need),
+        log_loss_base: model::log_loss(&base, &all, |s| s.need),
+        model: m,
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionScore {
+    pub budget: u32,
+    pub cases: usize,
+    /// Union recall over all visits, each call re-sending everything.
+    pub recall_plain: f64,
+    /// Union recall when later calls skip definitions already sent unchanged.
+    pub recall_delta: f64,
+    pub tokens_per_session: f64,
+}
+
+/// Replay each multi-hunk commit as a session visiting every hunk of the target file.
+pub fn sessions(cases: &[Case], budget: u32) -> SessionScore {
+    let multi: Vec<&Case> = cases.iter().filter(|c| c.visits.len() >= 2).collect();
+    let r: Vec<(usize, usize, usize, u32)> = multi
+        .par_iter()
+        .map(|c| {
+            let mut out = [0usize; 2];
+            let mut need = 0;
+            let mut tokens = 0;
+            for (k, delta) in [false, true].into_iter().enumerate() {
+                let mut seen: HashMap<(String, String), u64> = HashMap::new();
+                let mut shown = Shown { syms: HashMap::new(), names: HashSet::new(), tokens: 0, ms: 0.0, coverage: None };
+                for &line in &c.visits {
+                    let mut req = Request::new(c.file.clone(), line, budget);
+                    req.history_from = c.position;
+                    if delta {
+                        req.seen = seen.clone();
+                    }
+                    let Ok(ctx) = context::build(&c.ws, &req) else { continue };
+                    if delta {
+                        context::remember(&mut seen, &ctx);
+                    }
+                    tokens += if k == 1 { ctx.tokens } else { 0 };
+                    for i in &ctx.included {
+                        let e = shown.syms.entry((i.file.clone(), i.symbol.clone())).or_insert(i.mode);
+                        if i.mode == Mode::Full {
+                            *e = Mode::Full;
+                        }
+                        shown.names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
+                    }
+                }
+                let (cov, nd, _, _) = score_case(c, &shown);
+                out[k] = cov;
+                need = nd;
+            }
+            (out[0], out[1], need, tokens)
+        })
+        .collect();
+    let need: usize = r.iter().map(|x| x.2).sum();
+    let n = r.len().max(1) as f64;
+    SessionScore {
+        budget,
+        cases: r.len(),
+        recall_plain: r.iter().map(|x| x.0).sum::<usize>() as f64 / need.max(1) as f64,
+        recall_delta: r.iter().map(|x| x.1).sum::<usize>() as f64 / need.max(1) as f64,
+        tokens_per_session: r.iter().map(|x| x.3 as f64).sum::<f64>() / n,
     }
 }

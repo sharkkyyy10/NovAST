@@ -107,10 +107,19 @@ fn mcp_session() {
     assert!(rpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
     let tools = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["novast_context", "novast_map", "novast_skeleton", "novast_symbol", "novast_references", "novast_apply"]);
+    assert_eq!(
+        names,
+        vec!["novast_context", "novast_reset", "novast_map", "novast_skeleton", "novast_symbol", "novast_references", "novast_apply"]
+    );
     let ctx = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"novast_context","arguments":{"file":"src/app.ts","line":6,"budget":400}}})).unwrap();
     assert_eq!(ctx["result"]["isError"], false);
     assert!(ctx["result"]["content"][0]["text"].as_str().unwrap().contains("export function add"));
+    // Delta: the second call does not resend `add`.
+    let again = rpc(json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"novast_context","arguments":{"file":"src/app.ts","line":4,"budget":400}}})).unwrap();
+    let t = again["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t.contains("already in your context, unchanged: src/math.ts (add)"), "{t}");
+    let reset = rpc(json!({"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"novast_reset","arguments":{}}})).unwrap();
+    assert!(reset["result"]["content"][0]["text"].as_str().unwrap().starts_with("forgot "));
     let bad = rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"novast_apply","arguments":{"edits":[{"op":"delete_symbol","file":"src/app.ts","symbol":"missing"}]}}})).unwrap();
     assert_eq!(bad["result"]["isError"], true);
     assert!(bad["result"]["content"][0]["text"].as_str().unwrap().contains("no symbol `missing`"));
@@ -254,4 +263,39 @@ fn bridge_requires_token_and_local_host() {
     assert!(v["context"].as_str().unwrap().contains("export function add"));
     child.kill().unwrap();
     let _ = child.wait();
+}
+
+#[test]
+fn edit_loop_follows_up_on_signature_drift() {
+    let dir = project();
+    let changed = r#"[{"op":"replace_symbol","file":"src/math.ts","symbol":"add","code":"export function add(a: number, b: number, c: number): number {\n  return a + b + c;\n}"}]"#;
+    let (port, h) = mock_server(vec![openai_reply(changed), openai_reply("[]")]);
+    let out = novast(dir.path())
+        .args(["edit", "src/math.ts:2", "take", "three", "numbers"])
+        .env("NOVAST_BASE_URL", format!("http://127.0.0.1:{port}/v1"))
+        .env("NOVAST_MODEL", "m")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: `add` in src/math.ts changed signature"), "{stderr}");
+    assert!(stderr.contains("src/app.ts:3 total"), "{stderr}");
+    let seen = h.join().unwrap();
+    let follow = seen[1]["messages"][3]["content"].as_str().unwrap();
+    assert!(follow.contains("change definitions other code depends on"), "{follow}");
+    assert!(std::fs::read_to_string(dir.path().join("src/math.ts")).unwrap().contains("c: number"));
+}
+
+#[test]
+fn context_explain_and_session() {
+    let dir = project();
+    let out = novast(dir.path()).args(["context", "src/app.ts:6", "--explain"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("p(need)") && err.contains("src/math.ts::add"), "{err}");
+    assert!(err.contains("expected coverage"), "{err}");
+    let sess = dir.path().join("s.json");
+    let s = sess.to_str().unwrap();
+    assert!(novast(dir.path()).args(["context", "src/app.ts:6", "--session", s]).output().unwrap().status.success());
+    let second = novast(dir.path()).args(["context", "src/app.ts:4", "--session", s]).output().unwrap();
+    assert!(String::from_utf8_lossy(&second.stdout).contains("already in your context, unchanged: src/math.ts (add)"));
 }

@@ -413,3 +413,79 @@ Operations:
 Symbols are qualified with dots through their enclosing classes/modules (e.g. Server.handle).
 Paths are relative to the workspace root, exactly as shown after `##` in the context.
 Lines shown as ⋮ are omitted code that still exists; never reproduce or delete it unless asked."#;
+
+/// An edit that changes a definition other code depends on.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Drift {
+    pub file: String,
+    pub symbol: String,
+    /// `signature_changed`, `removed`
+    pub kind: &'static str,
+    pub before: String,
+    pub after: String,
+    /// `path:line qual` of referencing definitions outside the edited files.
+    pub callers: Vec<String>,
+}
+
+impl std::fmt::Display for Drift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            "removed" => write!(f, "`{}` in {} was removed or renamed", self.symbol, self.file)?,
+            _ => write!(f, "`{}` in {} changed signature: `{}` → `{}`", self.symbol, self.file, self.before, self.after)?,
+        }
+        write!(f, "; still referenced by: {}", self.callers.join(", "))
+    }
+}
+
+fn signature(text: &str, s: &crate::parse::Symbol) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let decl_row = text[..s.decl_byte as usize].matches('\n').count() as u32;
+    let last = match s.hide {
+        Some((lo, _)) if lo > decl_row => lo - 1,
+        _ => decl_row,
+    };
+    let sig: Vec<&str> = (decl_row..=last.min(s.end_row)).filter_map(|r| lines.get(r as usize).copied()).collect();
+    sig.join(" ").split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('{').trim_end().to_string()
+}
+
+/// Definitions whose signature changed (or that disappeared) in `changes`, with the
+/// callers that the same batch did not touch.
+pub fn drift(ws: &Workspace, changes: &[FileChange]) -> Vec<Drift> {
+    let changed: std::collections::HashSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    let mut out = Vec::new();
+    for c in changes.iter().filter(|c| !c.created) {
+        let Ok(before) = std::fs::read_to_string(ws.root.join(&c.path)) else { continue };
+        let (Some(old), Some(new)) = (index_one(&c.path, &before), index_one(&c.path, &c.after)) else { continue };
+        for s in old.symbols.iter().filter(|s| s.kind == crate::lang::SymKind::Function || s.kind == crate::lang::SymKind::Type) {
+            let after = new.symbols.iter().find(|n| n.qual == s.qual);
+            let old_sig = signature(&before, s);
+            let (kind, new_sig) = match after {
+                None => ("removed", String::new()),
+                Some(n) => {
+                    let ns = signature(&c.after, n);
+                    if ns == old_sig {
+                        continue;
+                    }
+                    ("signature_changed", ns)
+                }
+            };
+            // Callers from the workspace index, excluding files this batch already edits.
+            let Some(&fid) = ws.index.by_path.get(&c.path) else { continue };
+            let Some(si) = ws.index.files[fid as usize].symbols.iter().position(|x| x.qual == s.qual) else { continue };
+            let mut callers: Vec<String> = ws
+                .index
+                .callers((fid, si as u32), 1.0)
+                .into_iter()
+                .filter(|(id, _)| !changed.contains(ws.index.file(*id).path.as_str()))
+                .map(|(id, _)| format!("{}:{} {}", ws.index.file(id).path, ws.index.sym(id).start_row + 1, ws.index.sym(id).qual))
+                .collect();
+            if callers.is_empty() {
+                continue;
+            }
+            callers.sort();
+            callers.truncate(15);
+            out.push(Drift { file: c.path.clone(), symbol: s.qual.clone(), kind, before: old_sig, after: new_sig, callers });
+        }
+    }
+    out
+}

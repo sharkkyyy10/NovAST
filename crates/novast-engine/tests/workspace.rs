@@ -234,3 +234,74 @@ fn cache_round_trip_is_identical() {
     assert_eq!(s2.reused, 4);
     assert_eq!(a.files, b.files);
 }
+
+#[test]
+fn coverage_is_reported_and_auto_budget_shrinks() {
+    let dir = project();
+    let ws = open(&dir);
+    let full = context::build(&ws, &Request::new("src/proxy.ts", 10, 3000)).unwrap();
+    let cov = full.coverage.expect("the shipped prior estimates coverage");
+    assert!((0.0..=1.0).contains(&cov));
+    let mut r = Request::new("src/proxy.ts", 10, 3000);
+    r.coverage = Some((cov * 0.5).max(0.01));
+    let auto = context::build(&ws, &r).unwrap();
+    assert!(auto.budget <= 3000 && auto.tokens <= auto.budget);
+    assert!(auto.coverage.unwrap() >= r.coverage.unwrap() - 1e-9 || auto.budget == 3000);
+    // Rank-only and learned packings both respect the budget.
+    for lv in [Some(true), Some(false)] {
+        let mut q = Request::new("src/proxy.ts", 10, 600);
+        q.learned_values = lv;
+        assert!(context::build(&ws, &q).unwrap().tokens <= 600);
+    }
+}
+
+#[test]
+fn delta_skips_unchanged_and_resends_changed() {
+    let dir = project();
+    let ws = open(&dir);
+    let first = context::build(&ws, &Request::new("src/proxy.ts", 10, 3000)).unwrap();
+    let mut seen = std::collections::HashMap::new();
+    context::remember(&mut seen, &first);
+    assert!(seen.keys().any(|(f, q)| f == "src/types.ts" && q == "Payload"));
+    let mut r = Request::new("src/proxy.ts", 14, 3000);
+    r.seen = seen.clone();
+    let second = context::build(&ws, &r).unwrap();
+    assert!(second.already_shown.iter().any(|a| a == "src/types.ts::Payload"));
+    assert!(second.text.contains("## already in your context, unchanged: "));
+    assert!(second.has("src/types.ts", "Payload").is_none());
+    // A changed definition is sent again.
+    let key = ("src/types.ts".to_string(), "Payload".to_string());
+    seen.insert(key, 1);
+    let mut r = Request::new("src/proxy.ts", 14, 3000);
+    r.seen = seen;
+    let third = context::build(&ws, &r).unwrap();
+    assert!(!third.already_shown.iter().any(|a| a == "src/types.ts::Payload"));
+}
+
+#[test]
+fn drift_lists_callers_outside_the_edit() {
+    let dir = project();
+    let ws = open(&dir);
+    let edits = vec![Edit::ReplaceSymbol {
+        file: Some("src/heatmap.ts".into()),
+        symbol: "generateHeatmap".into(),
+        code: "export function generateHeatmap(code: string, line: number, radius: number): string {\n  return code;\n}".into(),
+    }];
+    let changes = weave::plan(&ws, &edits).unwrap();
+    let d = weave::drift(&ws, &changes);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].kind, "signature_changed");
+    assert!(d[0].after.contains("radius: number"));
+    assert!(d[0].callers.iter().any(|c| c.starts_with("src/proxy.ts:") && c.ends_with("Proxy.buildPayload")), "{:?}", d[0].callers);
+    // Body-only change: no drift.
+    let body = vec![Edit::ReplaceSymbol {
+        file: Some("src/heatmap.ts".into()),
+        symbol: "generateHeatmap".into(),
+        code: "export function generateHeatmap(code: string, line: number): string {\n  return code.trim();\n}".into(),
+    }];
+    assert!(weave::drift(&ws, &weave::plan(&ws, &body).unwrap()).is_empty());
+    // Removal with callers left behind.
+    let del = vec![Edit::DeleteSymbol { file: Some("src/heatmap.ts".into()), symbol: "generateHeatmap".into() }];
+    let d = weave::drift(&ws, &weave::plan(&ws, &del).unwrap());
+    assert_eq!(d[0].kind, "removed");
+}

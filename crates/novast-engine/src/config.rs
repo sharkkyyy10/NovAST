@@ -20,11 +20,22 @@ pub struct Rank {
     /// Names with more definitions than this are too ambiguous to link.
     pub max_defs: usize,
     pub iterations: usize,
+    /// Weight of `obj.name` → free definition `name` links (vs. 1.0 for members).
+    pub member_to_free: f64,
 }
 
 impl Default for Rank {
     fn default() -> Self {
-        Rank { teleport: 0.3, reverse: 0.5, same_file: 1.5, file_share: 0.15, cochange_share: 0.15, max_defs: 12, iterations: 30 }
+        Rank {
+            teleport: 0.3,
+            reverse: 0.5,
+            same_file: 1.5,
+            file_share: 0.15,
+            cochange_share: 0.15,
+            max_defs: 12,
+            iterations: 30,
+            member_to_free: 1.0,
+        }
     }
 }
 
@@ -66,13 +77,19 @@ pub struct Config {
     pub rank: Rank,
     pub pack: Pack,
     pub tokenizer: TokenizerKind,
+    /// Learned relevance model; values come from it when it has been trained.
+    pub model: crate::model::Model,
 }
 
 impl Config {
     pub const FILE: &'static str = ".novast.toml";
 
+    /// `<root>/.novast.toml`, or the file named by `NOVAST_CONFIG` when set.
     pub fn load(root: &Path) -> anyhow::Result<Config> {
-        let p = root.join(Self::FILE);
+        let p = match std::env::var_os("NOVAST_CONFIG") {
+            Some(f) if !f.is_empty() => std::path::PathBuf::from(f),
+            _ => root.join(Self::FILE),
+        };
         if !p.exists() {
             return Ok(Config::default());
         }
@@ -80,7 +97,15 @@ impl Config {
         toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
     }
 
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
     }
+}
+
+pub fn to_toml<T: Serialize>(v: &T) -> anyhow::Result<String> {
+    toml::to_string_pretty(v).map_err(|e| anyhow::anyhow!("{e}"))
 }

@@ -7,6 +7,7 @@
 use crate::index::SymId;
 use crate::knapsack::{self, Gate, Item};
 use crate::lang::SymKind;
+use crate::model::Features;
 use crate::parse::Symbol;
 use crate::rank::{self, Seeds};
 use crate::workspace::{Text, Workspace};
@@ -41,11 +42,27 @@ pub struct Request {
     pub line_numbers: bool,
     /// Only use history older than this commit position (history replay).
     pub history_from: usize,
+    /// Force learned values (`Some(true)`) or rank scores (`Some(false)`); `None` follows the model.
+    pub learned_values: Option<bool>,
+    /// Pick the smallest budget (up to `budget`) whose expected coverage reaches this.
+    pub coverage: Option<f64>,
+    /// Definitions the caller already has, with their content hash: not sent again if unchanged.
+    pub seen: HashMap<(String, String), u64>,
 }
 
 impl Request {
     pub fn new(file: impl Into<String>, line: u32, budget: u32) -> Request {
-        Request { file: file.into(), line, budget, map_ratio: 0.0, line_numbers: false, history_from: 0 }
+        Request {
+            file: file.into(),
+            line,
+            budget,
+            map_ratio: 0.0,
+            line_numbers: false,
+            history_from: 0,
+            learned_values: None,
+            coverage: None,
+            seen: HashMap::new(),
+        }
     }
 }
 
@@ -58,6 +75,13 @@ pub struct Included {
     pub score: f64,
     pub start_line: u32,
     pub end_line: u32,
+    /// Learned probability that this definition is needed / will be edited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_need: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_edit: Option<f64>,
+    /// Hash of the definition's text, for delta sessions.
+    pub hash: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -69,6 +93,10 @@ pub struct Context {
     pub file: String,
     pub line: u32,
     pub included: Vec<Included>,
+    /// Expected share of the needed definitions this context covers (learned model only).
+    pub coverage: Option<f64>,
+    /// Definitions skipped because the caller already has them unchanged.
+    pub already_shown: Vec<String>,
     pub millis: u128,
 }
 
@@ -254,15 +282,21 @@ struct Plan {
     masks_pieces: Vec<(SymId, Mode, f64)>,
 }
 
+struct Values {
+    sig_mult: f64,
+    header_mult: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack(
     ws: &Workspace,
     scores: &[(SymId, f64)],
     bonus: &HashMap<SymId, f64>,
+    vals: &Values,
     capacity: u32,
     open: &HashSet<SymId>,
     open_files: &HashSet<u32>,
 ) -> Plan {
-    let cfg = &ws.config.pack;
     let ix = &ws.index;
     // Build gate tree: file gate -> container gates (by ancestry) -> items.
     let mut items: Vec<Item> = Vec::new();
@@ -293,7 +327,7 @@ fn pack(
                 }
                 let s = ix.sym(c);
                 let header = if open.contains(&c) { 0 } else { ws.text(c.0).map(|t| costs(&t, s).header).unwrap_or(0) };
-                let open_value = if open.contains(&c) { 0.0 } else { score_of.get(&c).copied().unwrap_or(0.0) * cfg.header_value };
+                let open_value = if open.contains(&c) { 0.0 } else { score_of.get(&c).copied().unwrap_or(0.0) * vals.header_mult };
                 keys.push(GateKey::Container(c));
                 cont.insert(c, Gate { header, open_value, key: keys.len() - 1, ..Default::default() });
                 let parent = s.parent.map(|p| (c.0, p));
@@ -316,7 +350,7 @@ fn pack(
         let c = costs(&text, s);
         let (options, modes) = if s.hide.is_some() && c.sig < c.full {
             let full = score + bonus.get(&id).copied().unwrap_or(0.0);
-            (vec![(c.sig, score * cfg.sig_value), (c.full, full)], vec![Mode::Signature, Mode::Full])
+            (vec![(c.sig, score * vals.sig_mult), (c.full, full)], vec![Mode::Signature, Mode::Full])
         } else {
             (vec![(c.full, score + bonus.get(&id).copied().unwrap_or(0.0))], vec![Mode::Full])
         };
@@ -379,6 +413,42 @@ enum GateKey {
 
 /// Build the context for a cursor position. The result never exceeds `req.budget` tokens.
 pub fn build(ws: &Workspace, req: &Request) -> Result<Context> {
+    match req.coverage {
+        Some(goal) if goal > 0.0 => auto_budget(ws, req, goal.min(0.999)),
+        _ => build_fixed(ws, req),
+    }
+}
+
+/// Smallest budget (≤ `req.budget`) whose expected coverage reaches `goal`.
+fn auto_budget(ws: &Workspace, req: &Request, goal: f64) -> Result<Context> {
+    let t0 = std::time::Instant::now();
+    let at = |b: u32| -> Result<Context> {
+        let mut r = req.clone();
+        r.budget = b;
+        r.coverage = None;
+        build_fixed(ws, &r)
+    };
+    let max = at(req.budget)?;
+    if max.coverage.map(|c| c < goal).unwrap_or(true) {
+        return Ok(max);
+    }
+    let (mut lo, mut hi) = (req.budget.min(300), req.budget);
+    let mut best = max;
+    while hi > lo + (hi / 20).max(50) {
+        let mid = lo + (hi - lo) / 2;
+        let c = at(mid)?;
+        if c.coverage.map(|x| x >= goal).unwrap_or(false) {
+            hi = mid;
+            best = c;
+        } else {
+            lo = mid;
+        }
+    }
+    best.millis = t0.elapsed().as_millis();
+    Ok(best)
+}
+
+fn build_fixed(ws: &Workspace, req: &Request) -> Result<Context> {
     let t0 = std::time::Instant::now();
     // Tiny budgets: shrink the forced part (target window, headers, imports) until it fits.
     for shrink in [1.0, 0.7, 0.5, 0.3, 0.15, 0.05] {
@@ -414,8 +484,31 @@ fn build_with(ws: &Workspace, req: &Request, shrink: f64) -> Result<Option<Conte
     build_inner(ws, req, shrink, true)
 }
 
-fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Result<Option<Context>> {
-    let t0 = std::time::Instant::now();
+/// FNV-1a of a definition's text: identifies "unchanged" across a session.
+pub fn symbol_hash(ws: &Workspace, id: SymId) -> u64 {
+    let s = ws.index.sym(id);
+    let Some(t) = ws.text(id.0) else { return 0 };
+    let bytes = t.text.as_bytes();
+    let (a, b) = (s.start_byte as usize, (s.end_byte as usize).min(bytes.len()));
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &x in &bytes[a.min(b)..b] {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Everything the ranking stage knows about the request, shared with training.
+pub struct Prepared {
+    pub fid: u32,
+    pub row: u32,
+    pub target: Option<SymId>,
+    /// Candidates (target and its ancestors excluded), rank score normalized to max 1.
+    pub scored: Vec<(SymId, f64)>,
+    pub features: Vec<Features>,
+}
+
+pub fn prepare(ws: &Workspace, req: &Request) -> Result<Prepared> {
     let ix = &ws.index;
     let Some(&fid) = ix.by_path.get(&req.file) else {
         bail!("not indexed: {} (unsupported language, ignored, or outside {})", req.file, ws.root.display())
@@ -423,6 +516,84 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
     let file = &ix.files[fid as usize];
     let text = ws.text(fid).ok_or_else(|| anyhow::anyhow!("cannot read {}", req.file))?;
     let row = req.line.saturating_sub(1).min(text.rows().saturating_sub(1));
+    let target = file.symbol_at(row).map(|i| (fid, i as u32));
+    let cochange = ws.history.cochange(&file.path, req.history_from);
+    let seeds = Seeds { target, loose_refs: file.file_refs.clone(), file: fid, cochange: cochange.clone() };
+    let ranked = rank::personalized(ix, &seeds, &ws.config.rank);
+
+    let mut excluded: HashSet<SymId> = HashSet::new();
+    if let Some(t) = target {
+        excluded.insert(t);
+        for a in file.ancestors(t.1 as usize) {
+            excluded.insert((fid, a as u32));
+        }
+    }
+    let mut scored: Vec<(SymId, f64)> = ranked.into_iter().filter(|(id, _)| !excluded.contains(id)).collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    scored.truncate(ws.config.pack.candidates);
+    let top = scored.first().map(|x| x.1).unwrap_or(1.0).max(1e-12);
+    for s in &mut scored {
+        s.1 /= top;
+    }
+    if let Some(t) = target {
+        let ts = ix.sym(t);
+        scored.retain(|(id, _)| !(id.0 == fid && ts.start_row <= ix.sym(*id).start_row && ix.sym(*id).end_row <= ts.end_row));
+    }
+
+    // Features for the learned model.
+    let refs: HashSet<&str> = match target {
+        Some(t) => ix.sym(t).refs.iter().map(String::as_str).collect(),
+        None => file.file_refs.iter().map(String::as_str).collect(),
+    };
+    let tname = target.map(|t| ix.sym(t).name.as_str());
+    let dir = file.path.rsplit_once('/').map(|x| x.0).unwrap_or("");
+    let co_max = cochange.values().cloned().fold(0.0f64, f64::max).max(1e-12);
+    let features = scored
+        .iter()
+        .enumerate()
+        .map(|(pos, &(id, score))| {
+            let s = ix.sym(id);
+            let f = ix.file(id);
+            let same = id.0 == fid;
+            let d = if row < s.start_row { s.start_row - row } else { row.saturating_sub(s.end_row) } as f64;
+            let fdir = f.path.rsplit_once('/').map(|x| x.0).unwrap_or("");
+            let ndefs = ix.defs.get(&s.name).map(|v| v.len()).unwrap_or(1).max(1) as f64;
+            let lower = f.path.to_ascii_lowercase();
+            [
+                1.0,
+                (score + 1e-4).ln() / 10.0,
+                score,
+                score.sqrt(),
+                (pos < 3) as u8 as f64,
+                (pos < 10) as u8 as f64,
+                (pos < 30) as u8 as f64,
+                (pos < 100) as u8 as f64,
+                same as u8 as f64,
+                (same && d < 20.0) as u8 as f64,
+                (same && d < 80.0) as u8 as f64,
+                (!same && fdir == dir) as u8 as f64,
+                cochange.get(&f.path).copied().unwrap_or(0.0) / co_max,
+                (refs.contains(s.name.as_str()) || (s.parent.is_some() && refs.contains(format!(".{}", s.name).as_str()))) as u8 as f64,
+                tname.map(|n| s.refs.iter().any(|r| crate::parse::ref_base(r).0 == n)).unwrap_or(false) as u8 as f64,
+                (s.kind == SymKind::Function) as u8 as f64,
+                (s.kind == SymKind::Container) as u8 as f64,
+                matches!(s.kind, SymKind::Type | SymKind::Var) as u8 as f64,
+                ((s.end_row - s.start_row + 1) as f64).ln_1p() / 5.0,
+                1.0 / ndefs,
+                (lower.contains("test") || lower.contains("spec")) as u8 as f64,
+            ]
+        })
+        .collect();
+    Ok(Prepared { fid, row, target, scored, features })
+}
+
+fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Result<Option<Context>> {
+    let t0 = std::time::Instant::now();
+    let ix = &ws.index;
+    let prep = prepare(ws, req)?;
+    let (fid, row, target) = (prep.fid, prep.row, prep.target);
+    let file = &ix.files[fid as usize];
+    let text = ws.text(fid).ok_or_else(|| anyhow::anyhow!("cannot read {}", req.file))?;
 
     let mut map_text = String::new();
     let mut map_items = Vec::new();
@@ -434,11 +605,6 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
     let map_tokens = ws.tok.count(&map_text);
     let budget = req.budget.saturating_sub(map_tokens + if map_text.is_empty() { 0 } else { 2 });
 
-    let target = file.symbol_at(row).map(|i| (fid, i as u32));
-    let cochange = ws.history.cochange(&file.path, req.history_from);
-    let seeds = Seeds { target, loose_refs: file.file_refs.clone(), file: fid, cochange };
-    let ranked = rank::personalized(ix, &seeds, &ws.config.rank);
-
     // ---- forced content: target, its ancestors' headers, the imports it uses ----
     let mut masks = Masks::default();
     let mut forced_cost = ws.tok.count(&file_header(&file.path, Some("x"))) + 4;
@@ -448,7 +614,7 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
     let mut target_refs: HashSet<&str> = HashSet::new();
     let target_label = target.map(|t| ix.sym(t).qual.clone());
 
-    let push = |inc: &mut Vec<Included>, id: SymId, mode: Mode, score: f64| {
+    let push = |inc: &mut Vec<Included>, id: SymId, mode: Mode, score: f64, p: Option<(f64, f64)>| {
         let s = ws.index.sym(id);
         inc.push(Included {
             file: ws.index.file(id).path.clone(),
@@ -458,6 +624,9 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
             score,
             start_line: s.start_row + 1,
             end_line: s.end_row + 1,
+            p_need: p.map(|x| x.0),
+            p_edit: p.map(|x| x.1),
+            hash: symbol_hash(ws, id),
         });
     };
 
@@ -470,7 +639,7 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
             if full <= cap {
                 masks.apply(ws, fid, s, Mode::Full, None);
                 forced_cost += full;
-                push(&mut included, t, Mode::Full, 1.0);
+                push(&mut included, t, Mode::Full, 1.0, None);
             } else {
                 // Too large: keep its outline and the rows around the cursor.
                 let (lo, hi) = window_bounds(s);
@@ -480,7 +649,7 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
                 let (a, b, used) = grow_window(&text, lo, hi, row, outline, cap);
                 masks.apply(ws, fid, s, Mode::Window, Some((a, b)));
                 forced_cost += used;
-                push(&mut included, t, Mode::Window, 1.0);
+                push(&mut included, t, Mode::Window, 1.0, None);
             }
             open.insert(t);
             for a in file.ancestors(t.1 as usize) {
@@ -493,7 +662,7 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
                 masks.apply(ws, fid, sa, Mode::Header, None);
                 forced_cost += h;
                 open.insert(id);
-                push(&mut included, id, Mode::Header, 1.0);
+                push(&mut included, id, Mode::Header, 1.0, None);
             }
         }
         None => {
@@ -506,7 +675,7 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
         }
     }
     for imp in &file.imports {
-        if imp.names.iter().any(|n| target_refs.contains(n.as_str())) {
+        if imp.names.iter().any(|n| target_refs.contains(n.as_str()) || target_refs.contains(format!(".{n}").as_str())) {
             let c = text.cost(imp.start_row, imp.end_row);
             if shrink >= 0.5 && forced_cost + c <= budget {
                 masks.show(ws, fid, imp.start_row, imp.end_row);
@@ -515,56 +684,96 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
         }
     }
 
-    // ---- candidates ----
-    let mut scored: Vec<(SymId, f64)> = ranked.into_iter().filter(|(id, _)| !open.contains(id)).collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-    scored.truncate(ws.config.pack.candidates);
-    let top = scored.first().map(|x| x.1).unwrap_or(1.0).max(1e-12);
-    for s in &mut scored {
-        s.1 /= top;
-    }
-    // Skip symbols already fully inside the target's rows.
-    if let Some(t) = target {
-        let ts = ix.sym(t);
-        scored.retain(|(id, _)| !(id.0 == fid && ts.start_row <= ix.sym(*id).start_row && ix.sym(*id).end_row <= ts.end_row));
-    }
-
-    // Proximity prior: definitions near the cursor in the same file tend to change together.
+    // ---- values: learned probabilities, or rank score + proximity ----
+    let model = &ws.config.model;
+    let learned = model.is_valid() && model.trained_on > 0 && req.learned_values.unwrap_or(model.values);
+    let probs: Vec<(f64, f64)> = prep.features.iter().map(|x| (model.p_need(x), model.p_edit(x))).collect();
     let pk = &ws.config.pack;
+    let mut values: Vec<(SymId, f64)> = Vec::with_capacity(prep.scored.len());
     let mut bonus: HashMap<SymId, f64> = HashMap::new();
-    if pk.proximity > 0.0 {
-        for (id, _) in &scored {
-            if id.0 == fid {
-                let s = ix.sym(*id);
+    let mut prob_of: HashMap<SymId, (f64, f64)> = HashMap::new();
+    for (i, &(id, score)) in prep.scored.iter().enumerate() {
+        prob_of.insert(id, probs[i]);
+        if learned {
+            values.push((id, probs[i].0));
+            bonus.insert(id, model.edit_weight * probs[i].1);
+        } else {
+            values.push((id, score));
+            if pk.proximity > 0.0 && id.0 == fid {
+                let s = ix.sym(id);
                 let d = if row < s.start_row { s.start_row - row } else { row.saturating_sub(s.end_row) } as f64;
-                bonus.insert(*id, pk.proximity * (-d / pk.proximity_rows.max(1.0)).exp());
+                bonus.insert(id, pk.proximity * (-d / pk.proximity_rows.max(1.0)).exp());
             }
         }
     }
+    let vals =
+        if learned { Values { sig_mult: 1.0, header_mult: 1.0 } } else { Values { sig_mult: pk.sig_value, header_mult: pk.header_value } };
 
-    let mut capacity = budget.saturating_sub(forced_cost);
+    // ---- delta sessions: skip what the caller already has, unchanged ----
+    let mut already: Vec<String> = Vec::new();
+    let mut seen_mass = 0.0;
+    if !req.seen.is_empty() {
+        values.retain(|(id, _)| {
+            let key = (ix.file(*id).path.clone(), ix.sym(*id).qual.clone());
+            match req.seen.get(&key) {
+                Some(h) if *h == symbol_hash(ws, *id) => {
+                    already.push(format!("{}::{}", key.0, key.1));
+                    seen_mass += prob_of.get(id).map(|p| p.0).unwrap_or(0.0);
+                    false
+                }
+                _ => true,
+            }
+        });
+        already.sort();
+    }
+    let total_mass: f64 = probs.iter().map(|p| p.0).sum::<f64>() + model.outside.max(0.0);
+
+    let note = if already.is_empty() {
+        String::new()
+    } else {
+        // Grouped by file: `path (A, B.c)` — at most 30 names.
+        let mut by_file: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for a in already.iter().take(30) {
+            if let Some((f, q)) = a.split_once("::") {
+                by_file.entry(f).or_default().push(q);
+            }
+        }
+        let groups: Vec<String> = by_file.iter().map(|(f, qs)| format!("{f} ({})", qs.join(", "))).collect();
+        let more = if already.len() > 30 { format!("; and {} more", already.len() - 30) } else { String::new() };
+        format!("\n## already in your context, unchanged: {}{more}\n", groups.join("; "))
+    };
+    let note_cost = ws.tok.count(&note);
+    let mut capacity = budget.saturating_sub(forced_cost + note_cost);
     let mut pieces;
     loop {
-        let plan = pack(ws, &scored, &bonus, capacity, &open, &open_files);
+        let plan = pack(ws, &values, &bonus, &vals, capacity, &open, &open_files);
         pieces = plan.masks_pieces;
         let mut trial = Masks { files: masks.files.clone() };
         // `masks` keeps only forced rows; each attempt starts from it.
         for &(id, mode, _) in &pieces {
             trial.apply(ws, id.0, ix.sym(id), mode, None);
         }
-        let local = render(ws, &trial, Some(fid), target_label.as_deref(), req.line_numbers);
+        let mut local = render(ws, &trial, Some(fid), target_label.as_deref(), req.line_numbers);
+        local.push_str(&note);
         let total = ws.tok.count(&local) + map_tokens + if map_text.is_empty() { 0 } else { 2 };
         if total > req.budget && capacity == 0 && strict {
             return Ok(None);
         }
         if total <= req.budget || capacity == 0 {
             let text_out = if map_text.is_empty() { local } else { format!("{map_text}\n{local}") };
+            let mut covered = seen_mass;
             for &(id, mode, score) in &pieces {
-                push(&mut included, id, mode, score);
+                let p = prob_of.get(&id).copied();
+                if let Some(p) = p {
+                    covered += p.0;
+                }
+                push(&mut included, id, mode, score, p);
             }
             included.sort_by(|a, b| a.file.cmp(&b.file).then(a.start_line.cmp(&b.start_line)));
             let mut all = map_items;
             all.extend(included);
+            let coverage =
+                if model.trained_on > 0 && total_mass > 0.0 { Some(model.calibrate((covered / total_mass).min(1.0))) } else { None };
             return Ok(Some(Context {
                 tokens: total,
                 text: text_out,
@@ -573,6 +782,8 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
                 file: req.file.clone(),
                 line: req.line,
                 included: all,
+                coverage,
+                already_shown: already,
                 millis: t0.elapsed().as_millis(),
             }));
         }
@@ -613,6 +824,9 @@ pub fn map(ws: &Workspace, budget: u32) -> Result<Context> {
                         score,
                         start_line: s.start_row + 1,
                         end_line: s.end_row + 1,
+                        p_need: None,
+                        p_edit: None,
+                        hash: symbol_hash(ws, id),
                     }
                 })
                 .collect();
@@ -625,6 +839,8 @@ pub fn map(ws: &Workspace, budget: u32) -> Result<Context> {
                 file: String::new(),
                 line: 0,
                 included,
+                coverage: None,
+                already_shown: Vec::new(),
                 millis: t0.elapsed().as_millis(),
             });
         }
@@ -702,4 +918,14 @@ fn pack_with(ws: &Workspace, scored: &[(SymId, f64)], capacity: u32, cfg: &crate
     out.sort_by_key(|x| (x.0, x.1));
     out.dedup_by_key(|x| x.0);
     out
+}
+
+/// Remember what a context sent in full, so later requests in the same session skip it
+/// while it stays unchanged.
+pub fn remember(seen: &mut HashMap<(String, String), u64>, c: &Context) {
+    for i in &c.included {
+        if i.mode == Mode::Full {
+            seen.insert((i.file.clone(), i.symbol.clone()), i.hash);
+        }
+    }
 }

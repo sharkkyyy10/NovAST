@@ -44,6 +44,15 @@ enum Cmd {
         /// Print JSON with the list of included definitions
         #[arg(long)]
         json: bool,
+        /// Use the smallest budget (up to --budget) whose expected coverage reaches this, e.g. 0.8
+        #[arg(long)]
+        coverage: Option<f64>,
+        /// List every included definition with its learned probabilities
+        #[arg(long)]
+        explain: bool,
+        /// Session file: skip definitions already sent in full (and unchanged), then record this one
+        #[arg(long)]
+        session: Option<PathBuf>,
     },
     /// Cursor-independent map of the most central definitions
     Map {
@@ -97,8 +106,24 @@ enum Cmd {
         /// With --tune: write the result to .novast.toml
         #[arg(long)]
         write: bool,
+        /// Evaluate with the model from this file (written by `novast train`)
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Also replay multi-hunk commits as sessions (delta context vs re-sending)
+        #[arg(long)]
+        sessions: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Train a relevance model on the history of one or more repositories
+    Train {
+        #[arg(required = true, num_args = 1..)]
+        repos: Vec<PathBuf>,
+        #[arg(long, default_value_t = 60)]
+        commits: usize,
+        /// Write the model here (TOML `[model]` section; default: print it)
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Model Context Protocol server on stdio
     Mcp,
@@ -111,6 +136,33 @@ enum Cmd {
     Token,
     /// Print the edit protocol given to models
     Protocol,
+}
+
+fn load_model(p: &Path) -> Result<novast_engine::model::Model> {
+    let text = std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display()))?;
+    let cfg: Config = Config::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+    if !cfg.model.is_valid() {
+        bail!("{}: no valid [model] section", p.display());
+    }
+    Ok(cfg.model)
+}
+
+type Seen = std::collections::HashMap<(String, String), u64>;
+
+fn load_session(p: &Path) -> Seen {
+    let Ok(text) = std::fs::read_to_string(p) else { return Seen::new() };
+    let raw: std::collections::BTreeMap<String, u64> = serde_json::from_str(&text).unwrap_or_default();
+    raw.into_iter().filter_map(|(k, v)| k.split_once("::").map(|(f, q)| ((f.to_string(), q.to_string()), v))).collect()
+}
+
+fn save_session(p: &Path, seen: &Seen) -> Result<()> {
+    let raw: std::collections::BTreeMap<String, u64> = seen.iter().map(|((f, q), h)| (format!("{f}::{q}"), *h)).collect();
+    std::fs::write(p, serde_json::to_string_pretty(&raw)?)?;
+    Ok(())
+}
+
+fn toml_string<T: serde::Serialize>(v: &T) -> Result<String> {
+    novast_engine::config::to_toml(v)
 }
 
 fn split_target(t: &str) -> Result<(String, u32)> {
@@ -146,18 +198,31 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
-        Cmd::Context { target, budget, map_ratio, line_numbers, json } => {
+        Cmd::Context { target, budget, map_ratio, line_numbers, json, coverage, explain, session } => {
             let (file, line) = split_target(target)?;
             let ws = open(&cli, Some(&file))?;
             let mut req = Request::new(ws.rel(&file), line, *budget);
             req.map_ratio = *map_ratio;
             req.line_numbers = *line_numbers;
+            req.coverage = *coverage;
+            if let Some(p) = session {
+                req.seen = load_session(p);
+            }
             let c = context::build(&ws, &req)?;
+            if let Some(p) = session {
+                let mut seen = req.seen.clone();
+                context::remember(&mut seen, &c);
+                save_session(p, &seen)?;
+            }
             if *json {
                 println!("{}", serde_json::to_string_pretty(&c)?);
             } else {
                 print!("{}", c.text);
-                eprintln!("[novast] {} / {} tokens, {} definitions, {} ms", c.tokens, c.budget, c.included.len(), c.millis);
+                if *explain {
+                    eprint!("{}", report::explain(&c));
+                }
+                let cov = c.coverage.map(|x| format!(", ~{:.0}% expected coverage", x * 100.0)).unwrap_or_default();
+                eprintln!("[novast] {} / {} tokens, {} definitions{cov}, {} ms", c.tokens, c.budget, c.included.len(), c.millis);
             }
         }
         Cmd::Map { budget, json } => {
@@ -216,6 +281,9 @@ fn run() -> Result<()> {
             for c in &changes {
                 print!("{}", c.diff);
             }
+            for d in weave::drift(&ws, &changes) {
+                eprintln!("[novast] warning: {d}");
+            }
             if *dry_run {
                 eprintln!("[novast] dry run: {} file(s) would change", changes.len());
             } else {
@@ -233,6 +301,9 @@ fn run() -> Result<()> {
             for ch in &outcome.changes {
                 print!("{}", ch.diff);
             }
+            for d in &outcome.drift {
+                eprintln!("[novast] warning: {d}");
+            }
             if *dry_run {
                 eprintln!("[novast] dry run after {} attempt(s): nothing written", outcome.attempts);
             } else {
@@ -240,9 +311,12 @@ fn run() -> Result<()> {
                 eprintln!("[novast] wrote {} file(s) after {} attempt(s)", outcome.changes.len(), outcome.attempts);
             }
         }
-        Cmd::Bench { commits, budgets, tune, write, json } => {
+        Cmd::Bench { commits, budgets, tune, write, model, sessions, json } => {
             let root = root_for(&cli.root, None);
-            let config = Config::load(&root)?;
+            let mut config = Config::load(&root)?;
+            if let Some(m) = model {
+                config.model = load_model(m)?;
+            }
             let opts = bench::Options { commits: *commits, budgets: budgets.clone(), ..Default::default() };
             eprintln!("[novast] replaying up to {commits} commits…");
             let mut cases = bench::collect(&root, &opts, &config)?;
@@ -256,17 +330,26 @@ fn run() -> Result<()> {
             } else {
                 None
             };
-            let scores = bench::evaluate(&cases, budgets, &["novast", "skeleton", "window"]);
+            let scores = bench::evaluate(&cases, budgets, &["novast", "learned", "ppr", "skeleton", "window"]);
             let rep = bench::Report {
                 repo: root.display().to_string(),
                 cases: cases.len(),
                 needs: cases.iter().map(|c| c.modified.len() + c.used.len()).sum(),
                 scores,
             };
+            let sess: Vec<bench::SessionScore> =
+                if *sessions { budgets.iter().map(|&b| bench::sessions(&cases, b)).collect() } else { Vec::new() };
             if *json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"report": rep, "tune": tuned}))?);
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"report": rep, "tune": tuned, "sessions": sess}))?);
             } else {
                 print!("{}", report::bench_table(&rep));
+                if !sess.is_empty() {
+                    println!("\nSessions (visit every hunk of the target file in turn; union of what was shown):");
+                    println!("budget/call  sessions  re-send recall  delta recall");
+                    for s in &sess {
+                        println!("{:>11}  {:>8}  {:>13.1}%  {:>11.1}%", s.budget, s.cases, s.recall_plain * 100.0, s.recall_delta * 100.0);
+                    }
+                }
                 if let Some(t) = &tuned {
                     println!("\n{}", report::tune_text(t));
                 }
@@ -275,6 +358,31 @@ fn run() -> Result<()> {
                 let top = novast_engine::git::toplevel(&root).unwrap_or(root.clone());
                 std::fs::write(top.join(Config::FILE), t.config.to_toml())?;
                 eprintln!("[novast] wrote {}", top.join(Config::FILE).display());
+            }
+        }
+        Cmd::Train { repos, commits, out } => {
+            let config = Config::default();
+            let opts = bench::Options { commits: *commits, ..Default::default() };
+            eprintln!("[novast] replaying history of {} repositories…", repos.len());
+            let r = bench::train_repos(repos, &opts, &config)?;
+            for name in &r.repos {
+                eprintln!("  {name}");
+            }
+            eprintln!(
+                "[novast] {} commits, {} candidates, {} needed; log loss {:.4} (base rate {:.4})",
+                r.cases, r.samples, r.positives, r.log_loss_need, r.log_loss_base
+            );
+            #[derive(serde::Serialize)]
+            struct Out<'a> {
+                model: &'a novast_engine::model::Model,
+            }
+            let text = toml_string(&Out { model: &r.model })?;
+            match out {
+                Some(p) => {
+                    std::fs::write(p, text)?;
+                    eprintln!("[novast] wrote {}", p.display());
+                }
+                None => print!("{text}"),
             }
         }
         Cmd::Mcp => mcp::serve(&root_for(&cli.root, None))?,

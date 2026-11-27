@@ -19,30 +19,38 @@ fn out_edges(ix: &Index, id: SymId, w: &Rank, out: &mut Vec<(SymId, f64)>) {
     out.clear();
     let s = ix.sym(id);
     for name in &s.refs {
-        if let Some(defs) = ix.defs.get(name) {
-            if defs.len() > w.max_defs {
+        let (base, member) = crate::parse::ref_base(name);
+        // `x` and `.x` both present: the bare form already links fully.
+        if member && s.refs.binary_search_by(|r| r.as_str().cmp(base)).is_ok() {
+            continue;
+        }
+        let Some(defs) = ix.defs.get(base) else { continue };
+        if defs.len() > w.max_defs {
+            continue;
+        }
+        let share = 1.0 / defs.len() as f64;
+        for &d in defs {
+            if d == id {
                 continue;
             }
-            let share = 1.0 / defs.len() as f64;
-            for &d in defs {
-                if d != id {
-                    let local = if d.0 == id.0 { w.same_file } else { 1.0 };
-                    out.push((d, share * local));
-                }
+            let lw = if member && ix.sym(d).parent.is_none() { w.member_to_free } else { 1.0 };
+            if lw <= 0.0 {
+                continue;
             }
+            let local = if d.0 == id.0 { w.same_file } else { 1.0 };
+            out.push((d, share * local * lw));
         }
     }
     if w.reverse > 0.0 {
         let ndefs = ix.defs.get(&s.name).map(|v| v.len()).unwrap_or(1);
         if ndefs <= w.max_defs {
-            if let Some(refs) = ix.referrers.get(&s.name) {
-                if refs.len() <= 300 {
-                    let share = w.reverse / ndefs as f64;
-                    for &r in refs {
-                        if r != id {
-                            let local = if r.0 == id.0 { w.same_file } else { 1.0 };
-                            out.push((r, share * local));
-                        }
+            let refs = ix.callers(id, w.member_to_free);
+            if refs.len() <= 300 {
+                let share = w.reverse / ndefs as f64;
+                for &(r, lw) in &refs {
+                    if r != id {
+                        let local = if r.0 == id.0 { w.same_file } else { 1.0 };
+                        out.push((r, share * local * lw));
                     }
                 }
             }
@@ -65,10 +73,9 @@ pub fn personalized(ix: &Index, seeds: &Seeds, w: &Rank) -> HashMap<SymId, f64> 
         None => {
             let mut hits: Vec<SymId> = Vec::new();
             for n in &seeds.loose_refs {
-                if let Some(d) = ix.defs.get(n) {
-                    if d.len() <= w.max_defs {
-                        hits.extend(d.iter().copied());
-                    }
+                let d = ix.targets(n, w.member_to_free);
+                if d.len() <= w.max_defs {
+                    hits.extend(d.into_iter().map(|x| x.0));
                 }
             }
             if hits.is_empty() {

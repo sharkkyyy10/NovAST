@@ -101,9 +101,13 @@ files after `##` headers, with omitted code shown as ⋮. Make the smallest corr
 pub struct EditOutcome {
     pub changes: Vec<FileChange>,
     pub attempts: usize,
+    /// Signature changes whose callers are still not updated after the follow-up.
+    pub drift: Vec<weave::Drift>,
 }
 
-/// Ask for edits, validate them, and feed every rejection back until they apply.
+/// Ask for edits, validate them, and feed every rejection back until they apply. When
+/// the edits change a signature other code uses, the model gets one follow-up turn to
+/// update those callers.
 pub fn edit_loop(
     llm: &Llm,
     ws: &Workspace,
@@ -114,22 +118,48 @@ pub fn edit_loop(
 ) -> Result<EditOutcome> {
     let system = format!("{SYSTEM}\n\n{EDIT_PROTOCOL}");
     let mut messages = vec![("user".to_string(), format!("# Context\n{context}\n# Request\n{request}"))];
-    for attempt in 1..=retries + 1 {
+    let mut drift_asked = false;
+    let mut last_ok: Option<Vec<FileChange>> = None;
+    for attempt in 1..=retries + 2 {
         log(&format!("asking {} (attempt {attempt})", llm.model));
         let reply = llm.chat(&system, &messages)?;
         let feedback = match weave::parse_edits(&reply) {
             Err(e) => format!("Your reply could not be used: {e}. Reply with only the JSON array of edits."),
-            Ok(edits) if edits.is_empty() => {
+            Ok(edits) if edits.is_empty() && last_ok.is_none() => {
                 "The edit list was empty. Reply with the JSON array of edits that fulfils the request.".to_string()
             }
+            Ok(edits) if edits.is_empty() => {
+                let changes = last_ok.take().unwrap_or_default();
+                let drift = weave::drift(ws, &changes);
+                return Ok(EditOutcome { changes, attempts: attempt, drift });
+            }
             Ok(edits) => match weave::plan(ws, &edits) {
-                Ok(changes) => return Ok(EditOutcome { changes, attempts: attempt }),
+                Ok(changes) => {
+                    let drift = weave::drift(ws, &changes);
+                    if drift.is_empty() || drift_asked {
+                        return Ok(EditOutcome { changes, attempts: attempt, drift });
+                    }
+                    drift_asked = true;
+                    last_ok = Some(changes);
+                    let list: Vec<String> = drift.iter().map(|d| format!("- {d}")).collect();
+                    log(&format!("{} signature change(s) with callers outside the edit; asking for follow-up", drift.len()));
+                    format!(
+                        "The edits are valid, but they change definitions other code depends on:\n{}\n\
+                         Reply with the COMPLETE JSON array (your previous edits plus edits updating those callers). \
+                         If the callers need no change, reply with [].",
+                        list.join("\n")
+                    )
+                }
                 Err(e) => format!("These edits were rejected:\n{e}\nFix every problem and reply with the complete corrected JSON array."),
             },
         };
-        log(&format!("rejected: {}", feedback.lines().next().unwrap_or("")));
+        log(&format!("feedback: {}", feedback.lines().next().unwrap_or("")));
         messages.push(("assistant".to_string(), reply));
         messages.push(("user".to_string(), feedback));
     }
-    bail!("no valid edits after {} attempts", retries + 1)
+    if let Some(changes) = last_ok {
+        let drift = weave::drift(ws, &changes);
+        return Ok(EditOutcome { changes, attempts: retries + 2, drift });
+    }
+    bail!("no valid edits after {} attempts", retries + 2)
 }

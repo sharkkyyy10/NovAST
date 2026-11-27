@@ -164,7 +164,7 @@ pub fn index_source(path: &str, lang: Lang, code: &str) -> Option<FileIndex> {
     for s in &mut b.symbols {
         dedup(&mut s.refs);
         let own = s.name.clone();
-        s.refs.retain(|r| *r != own);
+        s.refs.retain(|r| ref_base(r).0 != own);
     }
     dedup(&mut b.file_refs);
     let lines = code.lines().count().max(1) as u32;
@@ -211,9 +211,11 @@ impl<'a> Builder<'a> {
         if lang::is_reference(node.kind()) {
             let name = &self.code[node.byte_range()];
             if name.len() > 1 && name.len() < 80 && !STOP.contains(&name) {
+                // `x.name` can only mean a member; record it as `.name` so it never links to free functions.
+                let r = if is_member_access(node) { format!(".{name}") } else { name.to_string() };
                 match ctx.owner {
-                    Some(o) => self.symbols[o as usize].refs.push(name.to_string()),
-                    None => self.file_refs.push(name.to_string()),
+                    Some(o) => self.symbols[o as usize].refs.push(r),
+                    None => self.file_refs.push(r),
                 }
             }
         }
@@ -266,6 +268,28 @@ impl<'a> Builder<'a> {
             refs: Vec::new(),
         });
         Some(idx)
+    }
+}
+
+/// Is `node` the member part of an access like `obj.name` / `obj->name` / `obj::name`-free?
+fn is_member_access(node: Node) -> bool {
+    let Some(p) = node.parent() else { return false };
+    let has_object = ["object", "operand", "expression", "receiver", "argument", "value"]
+        .iter()
+        .any(|f| p.child_by_field_name(f).map(|o| o.id() != node.id() && o.end_byte() <= node.start_byte()).unwrap_or(false));
+    if !has_object {
+        return false;
+    }
+    ["property", "attribute", "field", "name", "method"]
+        .iter()
+        .any(|f| p.child_by_field_name(f).map(|n| n.id() == node.id()).unwrap_or(false))
+}
+
+/// Ref names as stored: bare `name`, or `.name` for member access.
+pub fn ref_base(r: &str) -> (&str, bool) {
+    match r.strip_prefix('.') {
+        Some(b) => (b, true),
+        None => (r, false),
     }
 }
 
