@@ -230,7 +230,9 @@ fn bridge_requires_token_and_local_host() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(ready);
-    let token = std::fs::read_to_string(dir.path().join(".config/novast/token")).unwrap();
+    let out = novast(dir.path()).arg("token").output().unwrap();
+    let token = String::from_utf8(out.stdout).unwrap().lines().last().unwrap().trim().to_string();
+    assert_eq!(token.len(), 48);
     let base = format!("http://127.0.0.1:{port}");
     let status = |r: Result<ureq::Response, ureq::Error>| match r {
         Ok(r) => r.status(),
