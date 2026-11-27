@@ -1,1 +1,5 @@
-node_modules/
+/target
+**/node_modules/
+editors/vscode/out/
+*.vsix
+.novast-tmp*

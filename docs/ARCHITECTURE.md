@@ -1,0 +1,71 @@
+# Architecture
+
+```
+files ──► index ──► rank ──► pack ──► render ──► context
+            │         ▲         ▲
+            │    git co-change  real tokenizer
+            ▼
+          weave ◄── edits (CLI / MCP / model loop)
+            │
+          bench ── replays history through the same pipeline
+```
+
+## Index (`parse.rs`, `lang.rs`, `index.rs`)
+
+Each language has a table of node kinds: functions, containers (classes, impls, namespaces, modules), types, module-level variables, wrappers, and imports. The indexer walks the tree once:
+
+- **Definitions** get a qualified name built from their enclosing containers, plus language-specific qualifiers (Go receivers, C++ `Foo::bar`).
+- **Spans** grow outward through wrappers that belong only to the definition (`export`, decorators, `template<…>`, Dart `class_member`), then backward over doc comments and attributes that touch it. So showing, replacing or deleting a definition never leaves `export ` dangling, and never drops its docs.
+- **Hidden rows**: the interior of a body, which the signature view replaces with `⋮`. Brace bodies keep their closing row; indentation bodies (Python) hide to the end. Types of 30 rows or fewer have no hidden rows, because for a type the members are the useful part.
+- **References**: identifier-like nodes, attributed to the innermost definition (locals inside function bodies are never definitions).
+
+Files are discovered with the `ignore` crate (`.gitignore`, `.ignore`, `.novastignore`, plus `node_modules`, `target`, `dist`, … by default) and parsed in parallel with rayon. There are no shared locks: each file produces its own index, and the results are merged afterwards. The cache lives in the user cache directory, keyed by the workspace path, and is reused per file by size and mtime.
+
+## Rank (`rank.rs`)
+
+The graph has one node per definition. Edges:
+
+- `A → B` when A references a name that B defines, weight `1/|defs(name)|`, multiplied by `same_file` when both are in one file;
+- `B → A` (reverse, "used by") with weight `reverse/|defs(name)|`;
+- member → container, weight 0.5.
+
+Names with more than `max_defs` definitions are not linked.
+
+The restart distribution puts `1 − file_share − cochange_share` on the target, `file_share` on the target's file, and `cochange_share` on files that changed with it in past commits. Co-change between files is `n / √(changes(a)·changes(b))`, ignoring commits that touch more than 40 files. Power iteration runs over the neighborhood reachable within three hops (at most 10,000 nodes) and stops early once it converges.
+
+The repo map uses plain PageRank with a uniform restart, so it does not depend on the cursor.
+
+## Pack (`knapsack.rs`, `context.rs`)
+
+Each candidate is an *item* with up to two options: signature (cost of its visible rows plus the `⋮` line) and full. Values are `score × sig_value` and `score + proximity_bonus`. Items sit inside *gates*: file headers and container headers, which must be paid once before any item inside them is visible. Opening a container gate also earns its own value (seeing that a referenced class exists).
+
+The solver processes gates recursively. For each gate it shifts the incoming DP table by the header cost, folds in its items (a multiple-choice step per item), then its child gates, and finally keeps the better of opened and closed. Every stage records its decisions, so the selection can be rebuilt exactly. Cost is `O(items × cells × options)` with `cells ≤ 4096`. Larger budgets are quantized by rounding every cost up, so the solution never exceeds the budget. Unit tests compare the solver against exhaustive search on random gate trees.
+
+Forced content is paid first:
+
+- the target, in full, or windowed around the cursor if it is larger than `target_share` of the budget;
+- the headers of its ancestors;
+- the imports it actually uses.
+
+After rendering, the real output is tokenized. If estimates were optimistic, capacity shrinks and the solve repeats. If the forced content alone does not fit, it degrades step by step: smaller window, then no headers, then no imports. The budget is a hard guarantee.
+
+## Render
+
+Line masks over the original text; each hidden run becomes a single `⋮` line. Files appear in path order, with the target file last. The output is deterministic, so identical inputs give byte-identical prompts.
+
+## Weave (`weave.rs`)
+
+Edits resolve symbols by qualified name, or by bare name when unique, against a fresh parse of the current file. They become byte splices, which are checked for overlap and applied in reverse order. The result is re-parsed: if the ERROR/MISSING node count rises, the batch is rejected with locations and source lines, and nothing is written. Indentation is re-applied from the target's line. Writes go to a temp file in the same directory and are renamed into place, keeping permissions.
+
+## Bench (`bench.rs`)
+
+For each recent commit that touches at most 12 source files:
+
+1. List the parent tree with `git ls-tree` and read blobs through a single `git cat-file --batch` process. Parsed files are cached by blob id and language, so unchanged files are parsed once across all snapshots.
+2. The target is the modified file with the most changed lines, and the cursor is the first changed line.
+3. Ground truth:
+   - *modified*: innermost definitions overlapping changed old-side rows, outside the target;
+   - *used*: names in added lines that resolve to existing definitions and that the target's own text does not already show.
+4. Co-change is computed only from commits older than the one being replayed, so the future never leaks in.
+
+`--tune` runs coordinate descent over six weights on even-numbered cases, and reports the objective on odd-numbered ones.

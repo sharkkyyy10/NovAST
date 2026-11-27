@@ -1,0 +1,41 @@
+{
+  "name": "novast",
+  "displayName": "NovAST",
+  "description": "Ranked, budget-exact code context for LLMs, from your cursor",
+  "version": "2.0.0",
+  "publisher": "sharkkyyy10",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/sharkkyyy10/NovAST" },
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "novast.copyContext", "title": "NovAST: Copy Context at Cursor" },
+      { "command": "novast.showContext", "title": "NovAST: Show Context at Cursor" },
+      { "command": "novast.copySkeleton", "title": "NovAST: Copy File Skeleton" }
+    ],
+    "keybindings": [
+      { "command": "novast.copyContext", "key": "ctrl+alt+n", "mac": "cmd+alt+n", "when": "editorTextFocus" }
+    ],
+    "configuration": {
+      "title": "NovAST",
+      "properties": {
+        "novast.path": { "type": "string", "default": "novast", "description": "Path to the novast binary" },
+        "novast.budget": { "type": "number", "default": 4000, "minimum": 200, "description": "Token budget for copied context" },
+        "novast.bridge.enabled": { "type": "boolean", "default": false, "description": "Report the cursor to a running `novast serve` bridge (for the browser userscript)" },
+        "novast.bridge.port": { "type": "number", "default": 6543 }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.7",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.5"
+  }
+}

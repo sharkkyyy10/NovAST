@@ -1,0 +1,158 @@
+//! Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0).
+
+use crate::report;
+use anyhow::Result;
+use novast_engine::context::{self, Request};
+use novast_engine::weave::{self, Edit, EDIT_PROTOCOL};
+use novast_engine::Workspace;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+const PROTOCOL: &str = "2025-06-18";
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "novast_context",
+            "description": "Ranked, token-budgeted context for a cursor position: the definition being edited in full, plus the code it depends on and the code that depends on it, as signatures or full bodies chosen to fit the budget exactly. Omitted code is shown as ⋮.",
+            "inputSchema": {"type": "object", "properties": {
+                "file": {"type": "string", "description": "Path relative to the workspace root (or absolute)"},
+                "line": {"type": "integer", "minimum": 1, "description": "1-based cursor line"},
+                "budget": {"type": "integer", "minimum": 200, "default": 4000, "description": "Token budget"},
+                "map_ratio": {"type": "number", "minimum": 0, "maximum": 0.9, "default": 0, "description": "Share of the budget for a cursor-independent repo map placed first (cache-friendly)"}
+            }, "required": ["file", "line"]}
+        },
+        {
+            "name": "novast_map",
+            "description": "Cursor-independent map of the repository's most central definitions, as signatures. Identical across calls until the code changes, so it caches well as a prompt prefix.",
+            "inputSchema": {"type": "object", "properties": {"budget": {"type": "integer", "minimum": 200, "default": 2000}}}
+        },
+        {
+            "name": "novast_skeleton",
+            "description": "A file with every function body hidden: imports, types, classes and signatures only.",
+            "inputSchema": {"type": "object", "properties": {"file": {"type": "string"}}, "required": ["file"]}
+        },
+        {
+            "name": "novast_symbol",
+            "description": "Full source of every definition with this name (`name` or `Outer.name`).",
+            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "file": {"type": "string"}}, "required": ["name"]}
+        },
+        {
+            "name": "novast_references",
+            "description": "Definitions that reference a name: the blast radius of changing it.",
+            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+        },
+        {
+            "name": "novast_apply",
+            "description": format!("Apply symbol-addressed edits. Each file is re-parsed and the whole batch is rejected, with reasons, if any edit adds a syntax error or cannot be resolved. Writes are atomic.\n{EDIT_PROTOCOL}"),
+            "inputSchema": {"type": "object", "properties": {
+                "edits": {"type": "array", "items": {"type": "object"}},
+                "dry_run": {"type": "boolean", "default": false}
+            }, "required": ["edits"]}
+        }
+    ])
+}
+
+fn arg_str<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
+    a.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing string argument `{k}`"))
+}
+
+fn call(ws: &mut Workspace, name: &str, args: &Value) -> Result<String, String> {
+    ws.refresh().map_err(|e| e.to_string())?;
+    match name {
+        "novast_context" => {
+            let file = ws.rel(arg_str(args, "file")?);
+            let line = args.get("line").and_then(Value::as_u64).ok_or("missing integer argument `line`")? as u32;
+            let mut req = Request::new(file, line, args.get("budget").and_then(Value::as_u64).unwrap_or(4000) as u32);
+            req.map_ratio = args.get("map_ratio").and_then(Value::as_f64).unwrap_or(0.0);
+            let c = context::build(ws, &req).map_err(|e| e.to_string())?;
+            Ok(c.text)
+        }
+        "novast_map" => {
+            let c = context::map(ws, args.get("budget").and_then(Value::as_u64).unwrap_or(2000) as u32).map_err(|e| e.to_string())?;
+            Ok(c.text)
+        }
+        "novast_skeleton" => {
+            let file = ws.rel(arg_str(args, "file")?);
+            context::skeleton(ws, &file).map_err(|e| e.to_string())
+        }
+        "novast_symbol" => {
+            let file = args.get("file").and_then(Value::as_str).map(|f| ws.rel(f));
+            Ok(report::symbol_text(ws, arg_str(args, "name")?, file.as_deref()))
+        }
+        "novast_references" => Ok(report::references_text(ws, arg_str(args, "name")?)),
+        "novast_apply" => {
+            let edits: Vec<Edit> =
+                serde_json::from_value(args.get("edits").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid edits: {e}"))?;
+            let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let changes = weave::plan(ws, &edits).map_err(|e| e.to_string())?;
+            if !dry {
+                weave::write(ws, &changes).map_err(|e| e.to_string())?;
+            }
+            let mut out = String::new();
+            for c in &changes {
+                out.push_str(&c.diff);
+            }
+            if out.is_empty() {
+                out.push_str("no changes");
+            }
+            Ok(if dry { format!("dry run, nothing written\n{out}") } else { out })
+        }
+        _ => Err(format!("unknown tool `{name}`")),
+    }
+}
+
+fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>) -> std::io::Result<()> {
+    let msg = match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err((code, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}}),
+    };
+    writeln!(out, "{msg}")?;
+    out.flush()
+}
+
+pub fn serve(root: &Path) -> Result<()> {
+    let mut ws = Workspace::open(root, true)?;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                reply(&mut out, &Value::Null, Err((-32700, format!("parse error: {e}"))))?;
+                continue;
+            }
+        };
+        let Some(id) = msg.get("id").cloned() else { continue }; // notification
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "novast", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Use novast_context before editing code at a location; it returns exactly the code that matters within a token budget. Use novast_apply for symbol-addressed, syntax-checked edits."
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                Ok(match call(&mut ws, name, &args) {
+                    Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                    Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+                })
+            }
+            "resources/list" => Ok(json!({"resources": []})),
+            "prompts/list" => Ok(json!({"prompts": []})),
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        reply(&mut out, &id, result)?;
+    }
+    Ok(())
+}
