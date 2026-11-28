@@ -5,6 +5,7 @@
 //! → render (line masks, cache-stable ordering) — plus AST-anchored edits and a
 //! git-history replay benchmark that measures all of it.
 
+pub mod alias;
 pub mod bench;
 pub mod config;
 pub mod context;

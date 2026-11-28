@@ -117,3 +117,35 @@ pub fn explain(c: &novast_engine::Context) -> String {
     }
     out
 }
+
+pub fn compression_text(c: &novast_engine::bench::CompressionReport) -> String {
+    let mut out = format!("\nCompression at {} tokens ({} commits; repository = {} tokens):\n", c.budget, c.cases, c.repo_tokens);
+    out.push_str("level  recall  edit-recall  sent   files it drew on  reduction vs files  vs repo  aliased\n");
+    for l in &c.levels {
+        out.push_str(&format!(
+            "{:<5}  {:>5.1}%  {:>10.1}%  {:>5.0}  {:>16.0}  {:>17.1}%  {:>6.2}%  {:>6.0}%\n",
+            format!("{:?}", l.level).to_lowercase(),
+            l.recall * 100.0,
+            l.edit_recall * 100.0,
+            l.mean_tokens,
+            l.mean_file_tokens,
+            l.vs_files * 100.0,
+            l.vs_repo * 100.0,
+            l.aliased * 100.0
+        ));
+    }
+    let o = &c.output;
+    if o.edits > 0 {
+        let pct = |x: u64| 100.0 * (1.0 - x as f64 / o.file_rewrite.max(1) as f64);
+        out.push_str(&format!(
+            "\nOutput for the {} definitions those commits changed:\n  rewrite whole files   {:>8} tokens\n  replace_symbol        {:>8} tokens  ({:.1}% less)\n  edit_symbol           {:>8} tokens  ({:.1}% less)\n",
+            o.edits,
+            o.file_rewrite,
+            o.replace_symbol,
+            pct(o.replace_symbol),
+            o.edit_symbol,
+            pct(o.edit_symbol)
+        ));
+    }
+    out
+}

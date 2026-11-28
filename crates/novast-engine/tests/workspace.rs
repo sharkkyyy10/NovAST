@@ -305,3 +305,88 @@ fn drift_lists_callers_outside_the_edit() {
     let d = weave::drift(&ws, &weave::plan(&ws, &del).unwrap());
     assert_eq!(d[0].kind, "removed");
 }
+
+fn verbose_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = String::from("export interface ConfigurationDescriptor {\n  name: string;\n}\n\n");
+    for i in 0..12 {
+        a.push_str(&format!(
+            "/** Builds descriptor {i}. */\nexport function buildConfigurationDescriptor{i}(previousConfigurationDescriptor: ConfigurationDescriptor): ConfigurationDescriptor {{\n  // copy the previous descriptor\n\n  const nextConfigurationDescriptor = {{ ...previousConfigurationDescriptor }};\n\n  // and rename it\n  nextConfigurationDescriptor.name = previousConfigurationDescriptor.name + '{i}';\n  return nextConfigurationDescriptor;\n}}\n\n"
+        ));
+    }
+    a.push_str("export function main(): ConfigurationDescriptor {\n  let d: ConfigurationDescriptor = { name: 'x' };\n");
+    for i in 0..12 {
+        a.push_str(&format!("  d = buildConfigurationDescriptor{i}(d);\n"));
+    }
+    a.push_str("  return d;\n}\n");
+    write(dir.path(), "src/conf.ts", &a);
+    dir
+}
+
+#[test]
+fn compression_levels_keep_budget_and_round_trip() {
+    use novast_engine::config::Compress;
+    let dir = verbose_project();
+    let mut ws = open(&dir);
+    let rows = fs::read_to_string(dir.path().join("src/conf.ts")).unwrap().lines().count() as u32;
+    for level in [Compress::None, Compress::Safe, Compress::Max] {
+        ws.config.compress = level;
+        for line in (1..=rows).step_by(7) {
+            for budget in [150, 400, 1200] {
+                let c = context::build(&ws, &Request::new("src/conf.ts", line, budget)).unwrap();
+                assert!(ws.tok.count(&c.text) <= budget, "{level:?} {line} {budget}");
+            }
+        }
+    }
+    // safe: no blank rows and no comment rows inside bodies; doc comments stay.
+    ws.config.compress = Compress::Safe;
+    let safe = context::build(&ws, &Request::new("src/conf.ts", 7, 3000)).unwrap();
+    assert!(!safe.text.lines().any(|l| l.trim().is_empty()), "{}", safe.text);
+    assert!(!safe.text.contains("// copy the previous descriptor"));
+    assert!(safe.text.contains("/** Builds descriptor 0. */"));
+    // max: aliases with a legend, losslessly expandable.
+    ws.config.compress = Compress::Max;
+    let max = context::build(&ws, &Request::new("src/conf.ts", 7, 3000)).unwrap();
+    assert!(!max.aliases.is_empty(), "{}", max.text);
+    assert!(max.text.contains(novast_engine::alias::LEGEND));
+    let body: String = max.text.lines().filter(|l| !l.starts_with(novast_engine::alias::LEGEND)).collect::<Vec<_>>().join("\n");
+    let expanded = novast_engine::alias::expand(&body, &max.aliases);
+    assert!(expanded.contains("previousConfigurationDescriptor"));
+    assert!(!max.aliases.iter().any(|(a, _)| expanded.contains(a.as_str())));
+    // Same budget, fewer or equal tokens per definition shown.
+    assert!(max.included.len() >= safe.included.len());
+}
+
+#[test]
+fn edit_symbol_and_tolerant_matching() {
+    let dir = verbose_project();
+    let ws = open(&dir);
+    // Exact find inside one definition.
+    let e = vec![Edit::EditSymbol {
+        file: Some("src/conf.ts".into()),
+        symbol: "buildConfigurationDescriptor3".into(),
+        find: "+ '3';".into(),
+        replace: "+ '-three';".into(),
+    }];
+    let ch = weave::plan(&ws, &e).unwrap();
+    assert!(ch[0].after.contains("previousConfigurationDescriptor.name + '-three';"));
+    assert_eq!(ch[0].after.matches("'-three'").count(), 1);
+    // The model saw compressed code (no blank line, no comment): still applies.
+    let e = vec![Edit::EditSymbol {
+        file: Some("src/conf.ts".into()),
+        symbol: "buildConfigurationDescriptor5".into(),
+        find: "  const nextConfigurationDescriptor = { ...previousConfigurationDescriptor };\n  nextConfigurationDescriptor.name = previousConfigurationDescriptor.name + '5';".into(),
+        replace: "  const nextConfigurationDescriptor = { ...previousConfigurationDescriptor, name: 'five' };".into(),
+    }];
+    let ch = weave::plan(&ws, &e).unwrap();
+    assert!(
+        ch[0].after.contains("  const nextConfigurationDescriptor = { ...previousConfigurationDescriptor, name: 'five' };\n  return"),
+        "{}",
+        ch[0].after
+    );
+    // A find shared by several definitions is rejected unless scoped.
+    let e = vec![Edit::Replace { file: "src/conf.ts".into(), search: "return nextConfigurationDescriptor;".into(), replace: "x".into() }];
+    assert!(weave::plan(&ws, &e).unwrap_err().to_string().contains("matched 12 times"));
+    let e = vec![Edit::EditSymbol { file: None, symbol: "main".into(), find: "not there".into(), replace: "x".into() }];
+    assert!(weave::plan(&ws, &e).unwrap_err().to_string().contains("was not found inside `main`"));
+}

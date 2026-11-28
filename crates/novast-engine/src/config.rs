@@ -62,6 +62,32 @@ impl Default for Pack {
     }
 }
 
+/// How shown code is encoded.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Compress {
+    /// Exact source rows.
+    None,
+    /// Drop blank rows and comment rows inside function bodies.
+    #[default]
+    Safe,
+    /// Also drop non-doc comments, and alias long identifiers (`α=generateHeatmap`),
+    /// expanded back losslessly in model output.
+    Max,
+}
+
+impl std::str::FromStr for Compress {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Compress::None),
+            "safe" => Ok(Compress::Safe),
+            "max" => Ok(Compress::Max),
+            _ => Err(format!("unknown compression `{s}` (none | safe | max)")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TokenizerKind {
@@ -77,6 +103,7 @@ pub struct Config {
     pub rank: Rank,
     pub pack: Pack,
     pub tokenizer: TokenizerKind,
+    pub compress: Compress,
     /// Learned relevance model; values come from it when it has been trained.
     pub model: crate::model::Model,
 }

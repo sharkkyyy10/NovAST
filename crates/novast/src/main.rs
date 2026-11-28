@@ -23,6 +23,9 @@ struct Cli {
     /// Do not read or write the index cache
     #[arg(long, global = true)]
     no_cache: bool,
+    /// Encoding of shown code: none | safe (default) | max (aliases, expanded back in edits)
+    #[arg(long, global = true)]
+    compress: Option<novast_engine::config::Compress>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -78,6 +81,9 @@ enum Cmd {
         edits: String,
         #[arg(long)]
         dry_run: bool,
+        /// Expand identifier aliases recorded in this session file (from `context --session`)
+        #[arg(long)]
+        session: Option<PathBuf>,
     },
     /// Ask a model for an edit at FILE:LINE, validate it, and apply it
     Edit {
@@ -112,6 +118,9 @@ enum Cmd {
         /// Also replay multi-hunk commits as sessions (delta context vs re-sending)
         #[arg(long)]
         sessions: bool,
+        /// Also measure compression levels and output-token savings (at the middle budget)
+        #[arg(long)]
+        compression: bool,
         #[arg(long)]
         json: bool,
     },
@@ -149,16 +158,34 @@ fn load_model(p: &Path) -> Result<novast_engine::model::Model> {
 
 type Seen = std::collections::HashMap<(String, String), u64>;
 
-fn load_session(p: &Path) -> Seen {
-    let Ok(text) = std::fs::read_to_string(p) else { return Seen::new() };
-    let raw: std::collections::BTreeMap<String, u64> = serde_json::from_str(&text).unwrap_or_default();
-    raw.into_iter().filter_map(|(k, v)| k.split_once("::").map(|(f, q)| ((f.to_string(), q.to_string()), v))).collect()
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Session {
+    #[serde(default)]
+    seen: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    aliases: Vec<(String, String)>,
 }
 
-fn save_session(p: &Path, seen: &Seen) -> Result<()> {
-    let raw: std::collections::BTreeMap<String, u64> = seen.iter().map(|((f, q), h)| (format!("{f}::{q}"), *h)).collect();
-    std::fs::write(p, serde_json::to_string_pretty(&raw)?)?;
+fn load_session(p: &Path) -> (Seen, Vec<(String, String)>) {
+    let Ok(text) = std::fs::read_to_string(p) else { return Default::default() };
+    let s: Session = serde_json::from_str(&text).unwrap_or_default();
+    let seen = s.seen.into_iter().filter_map(|(k, v)| k.split_once("::").map(|(f, q)| ((f.to_string(), q.to_string()), v))).collect();
+    (seen, s.aliases)
+}
+
+fn save_session(p: &Path, seen: &Seen, aliases: &[(String, String)]) -> Result<()> {
+    let s = Session { seen: seen.iter().map(|((f, q), h)| (format!("{f}::{q}"), *h)).collect(), aliases: aliases.to_vec() };
+    std::fs::write(p, serde_json::to_string_pretty(&s)?)?;
     Ok(())
+}
+
+/// Add newly used aliases to a session's table (one name per alias).
+fn merge_aliases(into: &mut Vec<(String, String)>, new: &[(String, String)]) {
+    for a in new {
+        if !into.iter().any(|(x, n)| x == &a.0 || n == &a.1) {
+            into.push(a.clone());
+        }
+    }
 }
 
 fn toml_string<T: serde::Serialize>(v: &T) -> Result<String> {
@@ -185,7 +212,11 @@ fn root_for(cli_root: &Option<PathBuf>, hint: Option<&str>) -> PathBuf {
 }
 
 fn open(cli: &Cli, hint: Option<&str>) -> Result<Workspace> {
-    Workspace::open(&root_for(&cli.root, hint), !cli.no_cache)
+    let mut ws = Workspace::open(&root_for(&cli.root, hint), !cli.no_cache)?;
+    if let Some(c) = cli.compress {
+        ws.config.compress = c;
+    }
+    Ok(ws)
 }
 
 fn main() {
@@ -206,13 +237,17 @@ fn run() -> Result<()> {
             req.line_numbers = *line_numbers;
             req.coverage = *coverage;
             if let Some(p) = session {
-                req.seen = load_session(p);
+                let (seen, aliases) = load_session(p);
+                req.seen = seen;
+                req.aliases = aliases;
             }
             let c = context::build(&ws, &req)?;
             if let Some(p) = session {
                 let mut seen = req.seen.clone();
                 context::remember(&mut seen, &c);
-                save_session(p, &seen)?;
+                let mut aliases = req.aliases.clone();
+                merge_aliases(&mut aliases, &c.aliases);
+                save_session(p, &seen, &aliases)?;
             }
             if *json {
                 println!("{}", serde_json::to_string_pretty(&c)?);
@@ -268,13 +303,16 @@ fn run() -> Result<()> {
                 println!("  {l:<11} {n}");
             }
         }
-        Cmd::Apply { edits, dry_run } => {
+        Cmd::Apply { edits, dry_run, session } => {
             let ws = open(&cli, None)?;
             let mut text = String::new();
             if edits == "-" {
                 std::io::stdin().read_to_string(&mut text)?;
             } else {
                 text = std::fs::read_to_string(edits).with_context(|| format!("cannot read {edits}"))?;
+            }
+            if let Some(p) = session {
+                text = novast_engine::alias::expand(&text, &load_session(p).1);
             }
             let list = weave::parse_edits(&text).map_err(anyhow::Error::msg)?;
             let changes = weave::plan(&ws, &list)?;
@@ -297,7 +335,7 @@ fn run() -> Result<()> {
             let llm = llm::Llm::from_env()?;
             let c = context::build(&ws, &Request::new(ws.rel(&file), line, *budget))?;
             eprintln!("[novast] context: {} tokens, {} definitions", c.tokens, c.included.len());
-            let outcome = llm::edit_loop(&llm, &ws, &c.text, &request.join(" "), *retries, &mut |m| eprintln!("[novast] {m}"))?;
+            let outcome = llm::edit_loop(&llm, &ws, &c.text, &c.aliases, &request.join(" "), *retries, &mut |m| eprintln!("[novast] {m}"))?;
             for ch in &outcome.changes {
                 print!("{}", ch.diff);
             }
@@ -311,9 +349,12 @@ fn run() -> Result<()> {
                 eprintln!("[novast] wrote {} file(s) after {} attempt(s)", outcome.changes.len(), outcome.attempts);
             }
         }
-        Cmd::Bench { commits, budgets, tune, write, model, sessions, json } => {
+        Cmd::Bench { commits, budgets, tune, write, model, sessions, compression, json } => {
             let root = root_for(&cli.root, None);
             let mut config = Config::load(&root)?;
+            if let Some(c) = cli.compress {
+                config.compress = c;
+            }
             if let Some(m) = model {
                 config.model = load_model(m)?;
             }
@@ -337,12 +378,26 @@ fn run() -> Result<()> {
                 needs: cases.iter().map(|c| c.modified.len() + c.used.len()).sum(),
                 scores,
             };
+            let comp = if *compression {
+                let mid = budgets.get(budgets.len() / 2).copied().unwrap_or(4000);
+                Some(bench::compression(&root, &mut cases, mid))
+            } else {
+                None
+            };
             let sess: Vec<bench::SessionScore> =
                 if *sessions { budgets.iter().map(|&b| bench::sessions(&cases, b)).collect() } else { Vec::new() };
             if *json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"report": rep, "tune": tuned, "sessions": sess}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"report": rep, "tune": tuned, "sessions": sess, "compression": comp})
+                    )?
+                );
             } else {
                 print!("{}", report::bench_table(&rep));
+                if let Some(c) = &comp {
+                    print!("{}", report::compression_text(c));
+                }
                 if !sess.is_empty() {
                     println!("\nSessions (visit every hunk of the target file in turn; union of what was shown):");
                     println!("budget/call  sessions  re-send recall  delta recall");

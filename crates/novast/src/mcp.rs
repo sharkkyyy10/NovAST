@@ -22,7 +22,8 @@ fn tools() -> Value {
                 "budget": {"type": "integer", "minimum": 200, "default": 4000, "description": "Token budget"},
                 "map_ratio": {"type": "number", "minimum": 0, "maximum": 0.9, "default": 0, "description": "Share of the budget for a cursor-independent repo map placed first (cache-friendly)"},
                 "coverage": {"type": "number", "minimum": 0, "maximum": 1, "description": "Use the smallest budget (up to `budget`) whose expected coverage reaches this"},
-                "delta": {"type": "boolean", "default": true, "description": "Skip definitions already sent in full earlier in this session and unchanged since"}
+                "delta": {"type": "boolean", "default": true, "description": "Skip definitions already sent in full earlier in this session and unchanged since"},
+                "compress": {"type": "string", "enum": ["none", "safe", "max"], "description": "none = exact rows; safe = no blank/comment rows in bodies (default); max = also identifier aliases, which novast_apply expands back"}
             }, "required": ["file", "line"]}
         },
         {
@@ -67,7 +68,13 @@ fn arg_str<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
 
 type Seen = std::collections::HashMap<(String, String), u64>;
 
-fn call(ws: &mut Workspace, seen: &mut Seen, name: &str, args: &Value) -> Result<String, String> {
+#[derive(Default)]
+struct Session {
+    seen: Seen,
+    aliases: Vec<(String, String)>,
+}
+
+fn call(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Result<String, String> {
     ws.refresh().map_err(|e| e.to_string())?;
     match name {
         "novast_context" => {
@@ -78,18 +85,31 @@ fn call(ws: &mut Workspace, seen: &mut Seen, name: &str, args: &Value) -> Result
             req.coverage = args.get("coverage").and_then(Value::as_f64);
             let delta = args.get("delta").and_then(Value::as_bool).unwrap_or(true);
             if delta {
-                req.seen = seen.clone();
+                req.seen = sess.seen.clone();
             }
-            let c = context::build(ws, &req).map_err(|e| e.to_string())?;
+            req.aliases = sess.aliases.clone();
+            let saved = ws.config.compress;
+            if let Some(c) = args.get("compress").and_then(Value::as_str) {
+                ws.config.compress = c.parse()?;
+            }
+            let built = context::build(ws, &req).map_err(|e| e.to_string());
+            ws.config.compress = saved;
+            let c = built?;
             if delta {
-                context::remember(seen, &c);
+                context::remember(&mut sess.seen, &c);
+            }
+            for a in &c.aliases {
+                if !sess.aliases.iter().any(|(x, n)| x == &a.0 || n == &a.1) {
+                    sess.aliases.push(a.clone());
+                }
             }
             let cov = c.coverage.map(|x| format!(", ~{:.0}% expected coverage", x * 100.0)).unwrap_or_default();
             Ok(format!("{}\n[{} / {} tokens{cov}]", c.text.trim_end(), c.tokens, c.budget))
         }
         "novast_reset" => {
-            let n = seen.len();
-            seen.clear();
+            let n = sess.seen.len();
+            sess.seen.clear();
+            sess.aliases.clear();
             Ok(format!("forgot {n} definitions"))
         }
         "novast_map" => {
@@ -141,7 +161,7 @@ fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>)
 
 pub fn serve(root: &Path) -> Result<()> {
     let mut ws = Workspace::open(root, true)?;
-    let mut seen = Seen::new();
+    let mut sess = Session::default();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -171,7 +191,7 @@ pub fn serve(root: &Path) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match call(&mut ws, &mut seen, name, &args) {
+                Ok(match call(&mut ws, &mut sess, name, &args) {
                     Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                     Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
                 })

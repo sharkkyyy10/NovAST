@@ -150,7 +150,7 @@ struct Cache {
     entries: HashMap<String, CacheEntry>,
 }
 
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 8;
 
 pub fn rel_path(root: &Path, p: &Path) -> String {
     let r = p.strip_prefix(root).unwrap_or(p);

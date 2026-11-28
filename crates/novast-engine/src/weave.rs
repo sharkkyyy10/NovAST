@@ -37,7 +37,16 @@ pub enum Edit {
         file: Option<String>,
         symbol: String,
     },
-    /// Exact text replacement; `search` must match exactly once.
+    /// Find/replace inside one definition: the cheapest way to change a few lines.
+    EditSymbol {
+        #[serde(default)]
+        file: Option<String>,
+        symbol: String,
+        find: String,
+        replace: String,
+    },
+    /// Text replacement; `search` must match exactly once (blank lines, comment-only
+    /// lines and indentation are tolerated when there is no exact match).
     Replace {
         file: String,
         search: String,
@@ -58,6 +67,7 @@ impl Edit {
     fn file_hint(&self) -> Option<&str> {
         match self {
             Edit::ReplaceSymbol { file, .. }
+            | Edit::EditSymbol { file, .. }
             | Edit::InsertBefore { file, .. }
             | Edit::InsertAfter { file, .. }
             | Edit::DeleteSymbol { file, .. } => file.as_deref(),
@@ -186,6 +196,7 @@ pub fn plan(ws: &Workspace, edits: &[Edit]) -> Result<Vec<FileChange>, WeaveErro
             None => {
                 let sym = match e {
                     Edit::ReplaceSymbol { symbol, .. }
+                    | Edit::EditSymbol { symbol, .. }
                     | Edit::InsertBefore { symbol, .. }
                     | Edit::InsertAfter { symbol, .. }
                     | Edit::DeleteSymbol { symbol, .. } => symbol,
@@ -234,20 +245,16 @@ pub fn plan(ws: &Workspace, edits: &[Edit]) -> Result<Vec<FileChange>, WeaveErro
         }
         let text = work.text.clone();
         match e {
-            Edit::Replace { search, replace, .. } => {
-                if search.is_empty() {
-                    problems.push(format!("{label}: empty `search`"));
-                    continue;
+            Edit::Replace { search, replace, .. } => match locate(&text, 0, text.len(), search, replace) {
+                Ok((s0, e0, rep)) => work.splices.push((s0, e0, rep)),
+                Err(why) => problems.push(format!("{label}: `search` {why} in {path}")),
+            },
+            Edit::EditSymbol { symbol, find: needle, replace, .. } => {
+                let Some(s) = find(work.index.as_ref(), symbol, &path, &label, &mut problems) else { continue };
+                match locate(&text, s.start_byte as usize, s.end_byte as usize, needle, replace) {
+                    Ok((s0, e0, rep)) => work.splices.push((s0, e0, rep)),
+                    Err(why) => problems.push(format!("{label}: `find` {why} inside `{symbol}` ({path})")),
                 }
-                let count = text.matches(search.as_str()).count();
-                if count != 1 {
-                    problems.push(format!(
-                        "{label}: `search` matched {count} times in {path}; it must match exactly once (include more surrounding lines)"
-                    ));
-                    continue;
-                }
-                let at = text.find(search.as_str()).unwrap();
-                work.splices.push((at, at + search.len(), replace.clone()));
             }
             Edit::Append { code, .. } => {
                 let sep = if text.ends_with("\n\n") || text.is_empty() {
@@ -345,6 +352,69 @@ pub fn plan(ws: &Workspace, edits: &[Edit]) -> Result<Vec<FileChange>, WeaveErro
     }
 }
 
+/// Find `needle` in `text[lo..hi]`: exactly once, or else once when blank lines,
+/// comment-only lines and indentation are ignored. Returns the byte range and the
+/// replacement adjusted to start at that range.
+fn locate(text: &str, lo: usize, hi: usize, needle: &str, replace: &str) -> Result<(usize, usize, String), String> {
+    if needle.trim().is_empty() {
+        return Err("is empty".into());
+    }
+    let region = &text[lo..hi];
+    let exact: Vec<usize> = region.match_indices(needle).map(|(i, _)| lo + i).collect();
+    match exact.len() {
+        1 => return Ok((exact[0], exact[0] + needle.len(), replace.to_string())),
+        n if n > 1 => return Err(format!("matched {n} times; it must match exactly once (include more surrounding lines)")),
+        _ => {}
+    }
+    // Loose match over significant lines.
+    let want: Vec<&str> = needle.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new(); // (content start, content end, trimmed)
+    let mut pos = lo;
+    for raw in region.split_inclusive('\n') {
+        let body = raw.trim_end_matches(['\n', '\r']);
+        let lead = body.len() - body.trim_start().len();
+        let t = body.trim();
+        if !t.is_empty() {
+            lines.push((pos + lead, pos + body.trim_end().len(), t));
+        }
+        pos += raw.len();
+    }
+    let skippable = |t: &str| ["//", "#", "/*", "*", "--"].iter().any(|p| t.starts_with(p));
+    let mut hits = Vec::new();
+    for i in 0..lines.len() {
+        if lines[i].2 != want[0] {
+            continue;
+        }
+        let (mut j, mut k) = (i, 0);
+        while j < lines.len() && k < want.len() {
+            if lines[j].2 == want[k] {
+                k += 1;
+                j += 1;
+            } else if k > 0 && skippable(lines[j].2) {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if k == want.len() {
+            hits.push((lines[i].0, lines[j - 1].1));
+        }
+    }
+    match hits.len() {
+        1 => {
+            let (s0, e0) = hits[0];
+            // The range starts after indentation, so drop that much indent from the
+            // replacement's first line (its other lines keep their own indentation).
+            let first_indent = needle.lines().find(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).unwrap_or(0);
+            let rep = replace.trim_matches('\n');
+            let ri = rep.len() - rep.trim_start().len();
+            Ok((s0, e0, rep[first_indent.min(ri)..].to_string()))
+        }
+        0 => Err("was not found".into()),
+        n => Err(format!("matched {n} times; it must match exactly once (include more surrounding lines)")),
+    }
+}
+
 fn find<'a>(
     ix: Option<&'a FileIndex>,
     symbol: &str,
@@ -403,6 +473,7 @@ pub fn write(ws: &Workspace, changes: &[FileChange]) -> std::io::Result<()> {
 /// Instructions for a model producing edits in this format.
 pub const EDIT_PROTOCOL: &str = r#"Reply with ONLY a JSON array of edit operations, no prose. Address code by symbol name, never by line number.
 Operations:
+  {"op":"edit_symbol","file":"path","symbol":"Class.method","find":"<exact lines inside it>","replace":"<new lines>"}
   {"op":"replace_symbol","file":"path","symbol":"Class.method","code":"<complete new definition>"}
   {"op":"insert_after","file":"path","symbol":"Name","code":"<new code>"}
   {"op":"insert_before","file":"path","symbol":"Name","code":"<new code>"}
@@ -410,6 +481,8 @@ Operations:
   {"op":"replace","file":"path","search":"<exact existing text, unique in the file>","replace":"<new text>"}
   {"op":"append","file":"path","code":"<code added at the end of the file>"}
   {"op":"create_file","file":"path","code":"<full file contents>"}
+Prefer edit_symbol: it costs the fewest output tokens. Use replace_symbol only when most of a definition changes.
+If the context has an `## aliases:` line, you may write either the alias or the real name; both are understood.
 Symbols are qualified with dots through their enclosing classes/modules (e.g. Server.handle).
 Paths are relative to the workspace root, exactly as shown after `##` in the context.
 Lines shown as ⋮ are omitted code that still exists; never reproduce or delete it unless asked."#;

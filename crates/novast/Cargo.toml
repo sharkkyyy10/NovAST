@@ -14,7 +14,7 @@ name = "novast"
 path = "src/main.rs"
 
 [dependencies]
-novast-engine = { path = "../novast-engine", version = "2.1.0" }
+novast-engine = { path = "../novast-engine", version = "2.2.0" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

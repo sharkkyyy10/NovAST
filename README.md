@@ -11,6 +11,7 @@ What is new here, as opposed to repo maps and AST skeletons (which already exist
 - **The budget is an exact, hard limit.** Selection is an exact knapsack over real token counts.
 - **Sessions do not pay twice.** Definitions an agent already received unchanged are not resent, and the freed budget goes to new code.
 - **Edits are checked for their blast radius.** If an edit changes a signature, callers it did not update are reported and sent back to the model.
+- **Tokens are cut at both ends, and the cuts are measured.** Input is selected, then encoded: blank and comment rows are dropped, and long identifiers are aliased (`α=generateHeatmap`) and expanded back exactly. Output is written as scoped `edit_symbol` find/replace operations instead of rewritten functions.
 
 ```
 $ novast context crates/novast-engine/src/knapsack.rs:129 --budget 700
@@ -105,6 +106,46 @@ An agent usually visits several places in one task. `novast bench --sessions` re
 
 Delta matched or beat re-sending everything on every repository at every budget tested (1k, 2k, 4k).
 
+### Compression: input and output, measured on real commits
+
+`novast bench --compression` replays the same commits at one budget for each encoding level. It also prices each commit's real change three ways: rewriting the files, `replace_symbol`, and `edit_symbol`.
+
+**Input, at 4,000 tokens.** The reduction is measured against pasting the files the context drew on, and against the whole repository:
+
+| Repository | Files it drew on | Sent | Reduction vs those files | vs whole repository |
+| :--- | ---: | ---: | ---: | ---: |
+| ComfyUI | ~280k tokens | ~3.9k | **98.6%** | 99.88% |
+| text-generation-webui | ~140k tokens | ~3.9k | **97.2%** | 98.73% |
+| Rust / JS monorepo | ~63k tokens | ~3.8k | **94.0%** | 98.82% |
+| JS / TS CLI | ~185k tokens | ~3.9k | **97.9%** | 99.62% |
+
+That reduction comes almost entirely from *selection*. Encoding can't add much on top: source code only compresses a few times even with gzip, and a model can't read gzip.
+
+What encoding buys instead is recall at the same budget, because more definitions fit:
+
+| Repository | `none` | `safe` (default) | `max` |
+| :--- | ---: | ---: | ---: |
+| ComfyUI | 54.7% | 55.0% | **56.6%** |
+| text-generation-webui | 76.2% | 76.2% | **77.3%** |
+| Rust / JS monorepo | 52.4% | 54.0% | **58.5%** |
+| JS / TS CLI | 61.5% | 62.2% | **69.7%** |
+
+- **`safe`** drops blank rows, and comment rows inside function bodies. Doc comments stay.
+- **`max`** also drops non-doc comments, and replaces long identifiers with single-token aliases declared once: `## aliases: α=previousConfigurationDescriptor β=…`. An alias is kept only if a recount with the real tokenizer proves it saves tokens. The saved budget is spent on more code (the knapsack is re-solved with the freed capacity). Aliases stay stable across a session. Every edit path (`edit`, MCP `novast_apply`, `apply --session`) expands them back losslessly before anything is applied.
+
+**Output.** These are the tokens needed to write the changes those commits made, priced as a model would write them:
+
+| Repository | Definitions changed | Rewrite whole files | `replace_symbol` | `edit_symbol` |
+| :--- | ---: | ---: | ---: | ---: |
+| ComfyUI | 167 | 978k | 202k (−79.4%) | **46k (−95.3%)** |
+| text-generation-webui | 78 | 482k | 84k (−82.7%) | **12k (−97.6%)** |
+| Rust / JS monorepo | 101 | 425k | 248k (−41.6%) | **52k (−87.7%)** |
+| JS / TS CLI | 72 | 670k | 168k (−75.0%) | **11k (−98.4%)** |
+
+`edit_symbol` is a find/replace scoped to one definition; the find text only has to be unique inside that definition. Matching tolerates blank lines, comment-only lines and indentation that compression hid from the model.
+
+Limits: `max` changes what the model reads. Whether a given model edits as well from aliased code as from plain code is not something this benchmark can measure without calling the model, which is why `safe` is the default.
+
 ## How it works
 
 1. **Index.** Tree-sitter parses every file not excluded by `.gitignore`, in parallel across all cores, into definitions: qualified names (`Server.handle`, `ns::Foo::run` → `ns.Foo.run`, Go receivers), spans that include `export`, decorators and doc comments, the body rows a signature view hides, and the names each definition references. The index is cached per file by size and modification time, so later runs only re-parse what changed.
@@ -133,6 +174,8 @@ novast context src/app.ts:42 --map-ratio 0.25      # cache-friendly repo map fir
 novast context src/app.ts:42 -b 8000 --coverage 0.8  # smallest budget reaching ~80%
 novast context src/app.ts:42 --explain             # P(need)/P(edit) per definition
 novast context src/app.ts:42 --session s.json      # skip what s.json says was sent
+novast --compress max context src/app.ts:42        # aliases; `apply --session` expands them
+novast bench --compression                         # measure input/output token reduction
 novast map --budget 2000                           # most central definitions
 novast skeleton src/app.ts                         # bodies hidden
 novast symbol Server.handle                        # full source of a definition
@@ -186,6 +229,7 @@ TypeScript, TSX, JavaScript (JSX/MJS/CJS), Python, Rust, Go, Java, C#, C, C++, R
 
 ```toml
 tokenizer = "o200k"        # o200k | cl100k | chars
+compress = "safe"          # none | safe | max
 
 [rank]
 teleport = 0.3             # restart probability

@@ -112,6 +112,7 @@ pub fn edit_loop(
     llm: &Llm,
     ws: &Workspace,
     context: &str,
+    aliases: &[(String, String)],
     request: &str,
     retries: usize,
     log: &mut dyn FnMut(&str),
@@ -123,7 +124,9 @@ pub fn edit_loop(
     for attempt in 1..=retries + 2 {
         log(&format!("asking {} (attempt {attempt})", llm.model));
         let reply = llm.chat(&system, &messages)?;
-        let feedback = match weave::parse_edits(&reply) {
+        // Model output may use the context's aliases: expand them back to real names.
+        let expanded = novast_engine::alias::expand(&reply, aliases);
+        let feedback = match weave::parse_edits(&expanded) {
             Err(e) => format!("Your reply could not be used: {e}. Reply with only the JSON array of edits."),
             Ok(edits) if edits.is_empty() && last_ok.is_none() => {
                 "The edit list was empty. Reply with the JSON array of edits that fulfils the request.".to_string()

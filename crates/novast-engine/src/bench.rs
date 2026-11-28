@@ -326,7 +326,7 @@ fn run_window(case: &Case, budget: u32) -> Option<Shown> {
     let t = std::time::Instant::now();
     let ws = &case.ws;
     let fid = *ws.index.by_path.get(&case.file)?;
-    let text = ws.text(fid)?;
+    let text = ws.text_at(fid, crate::config::Compress::None)?;
     let row = case.line - 1;
     let (mut a, mut b) = (row, row);
     let mut used = text.cost(a, b);
@@ -788,4 +788,187 @@ pub fn sessions(cases: &[Case], budget: u32) -> SessionScore {
         recall_delta: r.iter().map(|x| x.1).sum::<usize>() as f64 / need.max(1) as f64,
         tokens_per_session: r.iter().map(|x| x.3 as f64).sum::<f64>() / n,
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LevelScore {
+    pub level: crate::config::Compress,
+    pub recall: f64,
+    pub edit_recall: f64,
+    pub mean_tokens: f64,
+    /// Tokens of the whole files the context drew from (what pasting them would cost).
+    pub mean_file_tokens: f64,
+    /// 1 − sent / those files.
+    pub vs_files: f64,
+    /// 1 − sent / the whole repository.
+    pub vs_repo: f64,
+    /// Share of contexts that used aliases.
+    pub aliased: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct OutputScore {
+    /// Definitions changed by the replayed commits.
+    pub edits: usize,
+    /// Tokens to write each changed file out in full.
+    pub file_rewrite: u64,
+    /// Tokens as `replace_symbol` operations (whole new definitions).
+    pub replace_symbol: u64,
+    /// Tokens as `edit_symbol` operations (changed lines only).
+    pub edit_symbol: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CompressionReport {
+    pub budget: u32,
+    pub cases: usize,
+    pub repo_tokens: u64,
+    pub levels: Vec<LevelScore>,
+    pub output: OutputScore,
+}
+
+fn json_tokens(tok: &crate::tokens::Tokenizer, v: &serde_json::Value) -> u64 {
+    tok.count(&v.to_string()) as u64
+}
+
+/// The commit's change to one definition, as the smallest unique `find`/`replace` pairs.
+fn edit_symbol_ops(file: &str, qual: &str, old: &str, new: &str) -> Vec<serde_json::Value> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let diff = similar::TextDiff::from_lines(old, new);
+    let mut ops = Vec::new();
+    for group in diff.grouped_ops(0) {
+        let (Some(first), Some(last)) = (group.first(), group.last()) else { continue };
+        let (o0, o1) = (first.old_range().start, last.old_range().end);
+        let (n0, n1) = (first.new_range().start, last.new_range().end);
+        let new_lines: Vec<&str> = new.lines().collect();
+        // Grow context until `find` is unique (and non-empty) within the old definition.
+        let (mut a, mut b) = (o0, o1);
+        let (mut na, mut nb) = (n0, n1);
+        loop {
+            let find = old_lines[a..b].join("\n");
+            if !find.trim().is_empty() && old.matches(find.as_str()).count() == 1 {
+                break;
+            }
+            let grew = if a > 0 {
+                a -= 1;
+                na -= 1;
+                true
+            } else if b < old_lines.len() {
+                b += 1;
+                nb += 1;
+                true
+            } else {
+                false
+            };
+            if !grew {
+                break;
+            }
+        }
+        let find = old_lines[a..b.min(old_lines.len())].join("\n");
+        let replace = new_lines[na.min(new_lines.len())..nb.min(new_lines.len())].join("\n");
+        ops.push(serde_json::json!({"op": "edit_symbol", "file": file, "symbol": qual, "find": find, "replace": replace}));
+    }
+    ops
+}
+
+fn output_savings(root: &Path, cases: &[Case]) -> OutputScore {
+    let mut out = OutputScore::default();
+    let tok = crate::tokens::Tokenizer(crate::config::TokenizerKind::O200k);
+    for c in cases {
+        let mut files: Vec<&str> = c.modified.iter().map(|(f, _)| f.as_str()).collect();
+        files.sort();
+        files.dedup();
+        for f in files {
+            let Ok(new_text) = git::git(root, &["show", &format!("{}:{}", c.commit, f)]) else { continue };
+            let Some(&fid) = c.ws.index.by_path.get(f) else { continue };
+            let Some(old_text) = c.ws.source.read(f) else { continue };
+            let Some(new_ix) = index_one(f, &new_text) else { continue };
+            let rewrite = json_tokens(&tok, &serde_json::json!({"op": "create_file", "file": f, "code": new_text}));
+            let edits_before = out.edits;
+            for (mf, q) in c.modified.iter().filter(|(mf, _)| mf == f) {
+                let _ = mf;
+                let Some(os) = c.ws.index.files[fid as usize].symbols.iter().find(|s| &s.qual == q) else { continue };
+                let Some(ns) = new_ix.symbols.iter().find(|s| &s.qual == q) else { continue };
+                let old_sym = &old_text[os.start_byte as usize..os.end_byte as usize];
+                let new_sym = &new_text[ns.start_byte as usize..ns.end_byte as usize];
+                out.edits += 1;
+                out.replace_symbol +=
+                    json_tokens(&tok, &serde_json::json!({"op": "replace_symbol", "file": f, "symbol": q, "code": new_sym}));
+                let ops = edit_symbol_ops(f, q, old_sym, new_sym);
+                let edit_cost: u64 = ops.iter().map(|o| json_tokens(&tok, o)).sum();
+                let full_cost = json_tokens(&tok, &serde_json::json!({"op": "replace_symbol", "file": f, "symbol": q, "code": new_sym}));
+                // A model would pick the cheaper form; so does the measurement.
+                out.edit_symbol += edit_cost.min(full_cost);
+            }
+            if out.edits > edits_before {
+                out.file_rewrite += rewrite;
+            }
+        }
+    }
+    out
+}
+
+/// (covered, needs, edits shown full, edits, tokens sent, tokens of drawn-on files, aliased)
+type CompRow = (usize, usize, usize, usize, u32, u64, bool);
+
+/// Recall and token reduction per compression level at one budget, plus output savings.
+pub fn compression(root: &Path, cases: &mut [Case], budget: u32) -> CompressionReport {
+    use crate::config::Compress;
+    let top = git::toplevel(root).unwrap_or_else(|| root.to_path_buf());
+    let repo_tokens: u64 = cases
+        .first()
+        .map(|c| {
+            let ws = &c.ws;
+            (0..ws.index.files.len() as u32)
+                .into_par_iter()
+                .filter_map(|f| ws.source.read(&ws.index.files[f as usize].path).map(|t| ws.tok.count(&t) as u64))
+                .sum()
+        })
+        .unwrap_or(0);
+    let mut levels = Vec::new();
+    let saved: Vec<Compress> = cases.iter().map(|c| c.ws.config.compress).collect();
+    for level in [Compress::None, Compress::Safe, Compress::Max] {
+        for c in cases.iter_mut() {
+            c.ws.config.compress = level;
+        }
+        let rows: Vec<CompRow> = cases
+            .par_iter()
+            .filter_map(|c| {
+                let mut req = Request::new(c.file.clone(), c.line, budget);
+                req.history_from = c.position;
+                let ctx = context::build(&c.ws, &req).ok()?;
+                let mut shown = Shown { syms: HashMap::new(), names: HashSet::new(), tokens: ctx.tokens, ms: 0.0, coverage: None };
+                let mut files: HashSet<&str> = HashSet::new();
+                for i in &ctx.included {
+                    shown.syms.insert((i.file.clone(), i.symbol.clone()), i.mode);
+                    shown.names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
+                    files.insert(i.file.as_str());
+                }
+                files.insert(c.file.as_str());
+                let file_tokens: u64 = files.iter().filter_map(|f| c.ws.source.read(f)).map(|t| c.ws.tok.count(&t) as u64).sum();
+                let (cov, need, ef, en) = score_case(c, &shown);
+                Some((cov, need, ef, en, ctx.tokens, file_tokens, !ctx.aliases.is_empty()))
+            })
+            .collect();
+        let n = rows.len().max(1) as f64;
+        let sum = |f: fn(&CompRow) -> f64| rows.iter().map(f).sum::<f64>();
+        let need = sum(|r| r.1 as f64).max(1.0);
+        let en = sum(|r| r.3 as f64).max(1.0);
+        let sent = sum(|r| r.4 as f64);
+        let files = sum(|r| r.5 as f64).max(1.0);
+        levels.push(LevelScore {
+            level,
+            recall: sum(|r| r.0 as f64) / need,
+            edit_recall: sum(|r| r.2 as f64) / en,
+            mean_tokens: sent / n,
+            mean_file_tokens: files / n,
+            vs_files: 1.0 - sent / files,
+            vs_repo: if repo_tokens > 0 { 1.0 - (sent / n) / repo_tokens as f64 } else { 0.0 },
+            aliased: sum(|r| r.6 as u8 as f64) / n,
+        });
+    }
+    for (c, l) in cases.iter_mut().zip(saved) {
+        c.ws.config.compress = l;
+    }
+    CompressionReport { budget, cases: cases.len(), repo_tokens, levels, output: output_savings(&top, cases) }
 }

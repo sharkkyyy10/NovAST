@@ -48,6 +48,8 @@ pub struct Request {
     pub coverage: Option<f64>,
     /// Definitions the caller already has, with their content hash: not sent again if unchanged.
     pub seen: HashMap<(String, String), u64>,
+    /// Aliases already established in this session (reused for the same names).
+    pub aliases: Vec<(String, String)>,
 }
 
 impl Request {
@@ -62,6 +64,7 @@ impl Request {
             learned_values: None,
             coverage: None,
             seen: HashMap::new(),
+            aliases: Vec::new(),
         }
     }
 }
@@ -97,6 +100,8 @@ pub struct Context {
     pub coverage: Option<f64>,
     /// Definitions skipped because the caller already has them unchanged.
     pub already_shown: Vec<String>,
+    /// Identifier aliases used in `text` (compression `max`); expand model output with them.
+    pub aliases: Vec<(String, String)>,
     pub millis: u128,
 }
 
@@ -214,6 +219,9 @@ fn render_rows(text: &Text, mask: &[bool], line_numbers: bool, out: &mut String)
     let rows = text.rows() as usize;
     let mut gap = false;
     for r in 0..rows {
+        if text.is_dropped(r as u32) {
+            continue; // compressed away: no marker, the code around it is contiguous
+        }
         if mask.get(r).copied().unwrap_or(false) {
             if gap {
                 out.push_str(ELLIPSIS);
@@ -743,11 +751,15 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
         format!("\n## already in your context, unchanged: {}{more}\n", groups.join("; "))
     };
     let note_cost = ws.tok.count(&note);
+    let level = ws.config.compress;
     let mut capacity = budget.saturating_sub(forced_cost + note_cost);
-    let mut pieces;
+    let mut best: Option<Context> = None;
+    let mut boosts = 0;
+    let mut tried: HashSet<u32> = HashSet::new();
     loop {
+        tried.insert(capacity);
         let plan = pack(ws, &values, &bonus, &vals, capacity, &open, &open_files);
-        pieces = plan.masks_pieces;
+        let pieces = plan.masks_pieces;
         let mut trial = Masks { files: masks.files.clone() };
         // `masks` keeps only forced rows; each attempt starts from it.
         for &(id, mode, _) in &pieces {
@@ -755,25 +767,66 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
         }
         let mut local = render(ws, &trial, Some(fid), target_label.as_deref(), req.line_numbers);
         local.push_str(&note);
-        let total = ws.tok.count(&local) + map_tokens + if map_text.is_empty() { 0 } else { 2 };
-        if total > req.budget && capacity == 0 && strict {
-            return Ok(None);
+        let mut aliases = Vec::new();
+        if level == crate::config::Compress::Max {
+            let enc = crate::alias::encode(&local, &ws.tok, &req.aliases);
+            local = enc.text;
+            aliases = enc.aliases;
         }
-        if total <= req.budget || capacity == 0 {
+        let total = ws.tok.count(&local) + map_tokens + if map_text.is_empty() { 0 } else { 2 };
+        if total <= req.budget {
             let text_out = if map_text.is_empty() { local } else { format!("{map_text}\n{local}") };
             let mut covered = seen_mass;
+            let mut inc = included.clone();
             for &(id, mode, score) in &pieces {
                 let p = prob_of.get(&id).copied();
                 if let Some(p) = p {
                     covered += p.0;
                 }
-                push(&mut included, id, mode, score, p);
+                push(&mut inc, id, mode, score, p);
             }
-            included.sort_by(|a, b| a.file.cmp(&b.file).then(a.start_line.cmp(&b.start_line)));
-            let mut all = map_items;
-            all.extend(included);
+            inc.sort_by(|a, b| a.file.cmp(&b.file).then(a.start_line.cmp(&b.start_line)));
+            let mut all = map_items.clone();
+            all.extend(inc);
             let coverage =
                 if model.trained_on > 0 && total_mass > 0.0 { Some(model.calibrate((covered / total_mass).min(1.0))) } else { None };
+            let ctx = Context {
+                tokens: total,
+                text: text_out,
+                budget: req.budget,
+                target: target_label.clone(),
+                file: req.file.clone(),
+                line: req.line,
+                included: all,
+                coverage,
+                already_shown: already.clone(),
+                aliases,
+                millis: t0.elapsed().as_millis(),
+            };
+            // Aliasing freed budget: re-solve with more capacity and keep the fullest fit.
+            let slack = req.budget - total;
+            let better = best.as_ref().map(|b| ctx.included.len() >= b.included.len()).unwrap_or(true);
+            if better {
+                best = Some(ctx);
+            }
+            if level == crate::config::Compress::Max && boosts < 3 && slack > req.budget / 40 && !pieces.is_empty() {
+                boosts += 1;
+                let next = capacity + slack;
+                if !tried.contains(&next) {
+                    capacity = next;
+                    continue;
+                }
+            }
+            return Ok(best);
+        }
+        if let Some(b) = best.take() {
+            return Ok(Some(b));
+        }
+        if capacity == 0 {
+            if strict {
+                return Ok(None);
+            }
+            let text_out = if map_text.is_empty() { local } else { format!("{map_text}\n{local}") };
             return Ok(Some(Context {
                 tokens: total,
                 text: text_out,
@@ -781,9 +834,10 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
                 target: target_label,
                 file: req.file.clone(),
                 line: req.line,
-                included: all,
-                coverage,
+                included,
+                coverage: None,
                 already_shown: already,
+                aliases,
                 millis: t0.elapsed().as_millis(),
             }));
         }
@@ -841,6 +895,7 @@ pub fn map(ws: &Workspace, budget: u32) -> Result<Context> {
                 included,
                 coverage: None,
                 already_shown: Vec::new(),
+                aliases: Vec::new(),
                 millis: t0.elapsed().as_millis(),
             });
         }

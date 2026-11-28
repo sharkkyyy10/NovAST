@@ -299,3 +299,69 @@ fn context_explain_and_session() {
     let second = novast(dir.path()).args(["context", "src/app.ts:4", "--session", s]).output().unwrap();
     assert!(String::from_utf8_lossy(&second.stdout).contains("already in your context, unchanged: src/math.ts (add)"));
 }
+
+fn verbose(dir: &Path) {
+    let mut a = String::new();
+    for i in 0..10 {
+        a.push_str(&format!("export function computeRequestDescriptor{i}(incomingRequestDescriptor: string): string {{\n  return incomingRequestDescriptor + incomingRequestDescriptor + '{i}';\n}}\n"));
+    }
+    a.push_str("export function dispatchAll(incomingRequestDescriptor: string): string {\n");
+    for i in 0..10 {
+        a.push_str(&format!("  incomingRequestDescriptor = computeRequestDescriptor{i}(incomingRequestDescriptor);\n"));
+    }
+    a.push_str("  return incomingRequestDescriptor;\n}\n");
+    std::fs::write(dir.join("src/req.ts"), a).unwrap();
+}
+
+#[test]
+fn max_compression_round_trips_through_edits() {
+    let dir = project();
+    verbose(dir.path());
+    // Context with aliases recorded in a session file, then an aliased edit applied through it.
+    let sess = dir.path().join("s.json");
+    let out =
+        novast(dir.path()).args(["--compress", "max", "context", "src/req.ts:12", "--session", sess.to_str().unwrap()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("## aliases: "), "{text}");
+    let session: Value = serde_json::from_str(&std::fs::read_to_string(&sess).unwrap()).unwrap();
+    let pairs = session["aliases"].as_array().unwrap();
+    let (alias, name) = pairs
+        .iter()
+        .map(|p| (p[0].as_str().unwrap().to_string(), p[1].as_str().unwrap().to_string()))
+        .find(|(_, n)| n == "incomingRequestDescriptor")
+        .expect("the long parameter is aliased");
+    let edits = format!(
+        r#"[{{"op":"edit_symbol","file":"src/req.ts","symbol":"dispatchAll","find":"  return {alias};","replace":"  return {alias}.trim();"}}]"#
+    );
+    std::fs::write(dir.path().join("e.json"), edits).unwrap();
+    let out = novast(dir.path()).args(["apply", "e.json", "--session", sess.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let after = std::fs::read_to_string(dir.path().join("src/req.ts")).unwrap();
+    assert!(after.contains(&format!("  return {name}.trim();")), "{after}");
+}
+
+#[test]
+fn edit_loop_expands_aliases_from_the_model() {
+    let dir = project();
+    verbose(dir.path());
+    // The model answers in aliased form; whatever alias it uses must be expanded. Build the
+    // same context the CLI will send to learn the alias first.
+    let out = novast(dir.path()).args(["--compress", "max", "context", "src/req.ts:12", "--json"]).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let alias =
+        v["aliases"].as_array().unwrap().iter().find(|p| p[1] == "incomingRequestDescriptor").unwrap()[0].as_str().unwrap().to_string();
+    let reply = format!(
+        r#"[{{"op":"edit_symbol","file":"src/req.ts","symbol":"dispatchAll","find":"  return {alias};","replace":"  return {alias}.toUpperCase();"}}]"#
+    );
+    let (port, h) = mock_server(vec![openai_reply(&reply)]);
+    let out = novast(dir.path())
+        .args(["--compress", "max", "edit", "src/req.ts:12", "shout", "--budget", "4000"])
+        .env("NOVAST_BASE_URL", format!("http://127.0.0.1:{port}/v1"))
+        .env("NOVAST_MODEL", "m")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sent = h.join().unwrap();
+    assert!(sent[0]["messages"][1]["content"].as_str().unwrap().contains("## aliases: "));
+    assert!(std::fs::read_to_string(dir.path().join("src/req.ts")).unwrap().contains("  return incomingRequestDescriptor.toUpperCase();"));
+}

@@ -51,6 +51,8 @@ pub struct FileIndex {
     pub imports: Vec<Import>,
     /// Names referenced by module-level code outside any symbol.
     pub file_refs: Vec<String>,
+    /// Row ranges holding nothing but a comment (droppable when compressing).
+    pub comment_rows: Vec<(u32, u32)>,
     pub errors: u32,
 }
 
@@ -137,6 +139,7 @@ pub fn first_errors(root: Node, limit: usize) -> Vec<(u32, u32, String)> {
     out
 }
 
+#[derive(Clone)]
 struct Ctx {
     parent: Option<u32>,
     owner: Option<u32>,
@@ -149,6 +152,7 @@ struct Builder<'a> {
     symbols: Vec<Symbol>,
     imports: Vec<Import>,
     file_refs: Vec<String>,
+    comment_rows: Vec<(u32, u32)>,
 }
 
 const MAX_DEPTH: usize = 1500;
@@ -159,8 +163,8 @@ const STOP: &[&str] = &["self", "this", "super", "cls", "Self"];
 pub fn index_source(path: &str, lang: Lang, code: &str) -> Option<FileIndex> {
     let tree = lang.parse(code)?;
     let root = tree.root_node();
-    let mut b = Builder { lang, code, symbols: Vec::new(), imports: Vec::new(), file_refs: Vec::new() };
-    b.visit(root, &Ctx { parent: None, owner: None, in_body: false }, 0);
+    let mut b = Builder { lang, code, symbols: Vec::new(), imports: Vec::new(), file_refs: Vec::new(), comment_rows: Vec::new() };
+    b.walk(root);
     for s in &mut b.symbols {
         dedup(&mut s.refs);
         let own = s.name.clone();
@@ -175,6 +179,7 @@ pub fn index_source(path: &str, lang: Lang, code: &str) -> Option<FileIndex> {
         symbols: b.symbols,
         imports: b.imports,
         file_refs: b.file_refs,
+        comment_rows: b.comment_rows,
         errors: error_count(root),
     })
 }
@@ -185,26 +190,52 @@ fn dedup(v: &mut Vec<String>) {
 }
 
 impl<'a> Builder<'a> {
-    fn visit(&mut self, node: Node, ctx: &Ctx, depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
+    /// Pre-order walk with an explicit stack, so deeply nested code cannot overflow
+    /// the thread stack. Definitions are numbered in the same order a recursive walk would.
+    fn walk(&mut self, root: Node) {
+        let mut stack: Vec<(Node, Ctx, usize)> = vec![(root, Ctx { parent: None, owner: None, in_body: false }, 0)];
+        while let Some((node, ctx, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                continue;
+            }
+            if let Some(child_ctx) = self.visit(node, &ctx) {
+                let mut c = node.walk();
+                let kids: Vec<Node> = node.children(&mut c).collect();
+                for ch in kids.into_iter().rev() {
+                    stack.push((ch, child_ctx.clone(), depth + 1));
+                }
+            }
+        }
+    }
+
+    /// Handle one node; returns the context for its children, or `None` to skip them.
+    fn visit(&mut self, node: Node, ctx: &Ctx) -> Option<Ctx> {
+        if node.kind().contains("comment") {
+            // Whole-line comments only: nothing but whitespace around them on their rows.
+            let bytes = self.code.as_bytes();
+            let ls = self.code[..node.start_byte()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let le = self.code[node.end_byte()..].find('\n').map(|i| node.end_byte() + i).unwrap_or(self.code.len());
+            let before = bytes[ls..node.start_byte()].iter().all(|b| b.is_ascii_whitespace());
+            let after = bytes[node.end_byte()..le].iter().all(|b| b.is_ascii_whitespace());
+            if before && after {
+                self.comment_rows.push((node.start_position().row as u32, end_row(node)));
+            }
+            return None;
         }
         if !ctx.in_body && self.lang.is_import(node, self.code) {
             let mut names = Vec::new();
             collect_names(node, self.code, &mut names, 0);
             dedup(&mut names);
             self.imports.push(Import { start_row: node.start_position().row as u32, end_row: end_row(node), names });
-            return;
+            return None;
         }
         if !ctx.in_body {
             if let Some(kind) = self.lang.classify(node, self.code) {
                 if let Some(idx) = self.define(node, kind, ctx) {
-                    let child_ctx = match kind {
+                    return Some(match kind {
                         SymKind::Container => Ctx { parent: Some(idx), owner: Some(idx), in_body: false },
                         _ => Ctx { parent: Some(idx), owner: Some(idx), in_body: true },
-                    };
-                    self.children(node, &child_ctx, depth);
-                    return;
+                    });
                 }
             }
         }
@@ -219,15 +250,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        self.children(node, ctx, depth);
-    }
-
-    fn children(&mut self, node: Node, ctx: &Ctx, depth: usize) {
-        let mut c = node.walk();
-        let kids: Vec<Node> = node.children(&mut c).collect();
-        for ch in kids {
-            self.visit(ch, ctx, depth + 1);
-        }
+        Some(ctx.clone())
     }
 
     fn define(&mut self, node: Node, kind: SymKind, ctx: &Ctx) -> Option<u32> {

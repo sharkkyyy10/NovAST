@@ -53,9 +53,19 @@ After rendering, the real output is tokenized. If estimates were optimistic, cap
 
 Line masks over the original text; each hidden run becomes a single `⋮` line. Files appear in path order, with the target file last. The output is deterministic, so identical inputs give byte-identical prompts.
 
+## Compression (`workspace.rs`, `alias.rs`)
+
+The compression level is part of the text cache key. Each file's `Text` carries a dropped-row mask:
+- `safe`: blank rows, and whole-line comments inside function bodies;
+- `max`: blank rows, and every whole-line comment except the first row of a doc block that starts a definition.
+
+Dropped rows cost zero in the knapsack and are skipped without a `⋮` marker, so costs and output always agree.
+
+Under `max`, the rendered context is aliased. Identifiers that are long enough and repeat are candidates, ordered by estimated saving. Each is tried with a single-token symbol absent from the text, and kept only if the exact token count of text plus legend falls. Session aliases are reused first. If aliasing leaves slack, the knapsack is re-solved with that much more capacity (up to three times), keeping the fullest result that fits. `expand` replaces aliases with names; since alias symbols never occur in the source, this is exact.
+
 ## Weave (`weave.rs`)
 
-Edits resolve symbols by qualified name, or by bare name when unique, against a fresh parse of the current file. They become byte splices, which are checked for overlap and applied in reverse order. The result is re-parsed: if the ERROR/MISSING node count rises, the batch is rejected with locations and source lines, and nothing is written. Indentation is re-applied from the target's line. Writes go to a temp file in the same directory and are renamed into place, keeping permissions.
+`edit_symbol` and `replace` first look for an exact, unique match (inside the definition's span for `edit_symbol`). Failing that, they match on trimmed significant lines, skipping blank and comment-only lines in the file, so text copied from compressed context still applies. Edits resolve symbols by qualified name, or by bare name when unique, against a fresh parse of the current file. They become byte splices, which are checked for overlap and applied in reverse order. The result is re-parsed: if the ERROR/MISSING node count rises, the batch is rejected with locations and source lines, and nothing is written. Indentation is re-applied from the target's line. Writes go to a temp file in the same directory and are renamed into place, keeping permissions.
 
 ## Model (`model.rs`, `prior.rs`)
 

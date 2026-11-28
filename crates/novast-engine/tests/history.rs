@@ -75,4 +75,10 @@ fn replay_finds_needs_and_scores_methods() {
     assert!(m.is_valid() && m.trained_on > 0);
     let s = bench::sessions(&cases, 2000);
     assert!(s.recall_delta >= s.recall_plain - 1e-9);
+    let comp = bench::compression(d, &mut cases, 2000);
+    assert_eq!(comp.levels.len(), 3);
+    // A 40-token toy repo can cost more than its files (headers); only the budget is a given.
+    assert!(comp.levels.iter().all(|l| l.mean_tokens <= 2000.0 && l.vs_files <= 1.0));
+    assert!(comp.output.edits >= 1);
+    assert!(comp.output.edit_symbol <= comp.output.replace_symbol);
 }
