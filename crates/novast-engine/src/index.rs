@@ -200,8 +200,11 @@ pub fn index_one(rel: &str, code: &str) -> Option<FileIndex> {
     index_source(rel, lang, code)
 }
 
-fn cache_path(root: &Path) -> Option<PathBuf> {
-    let base = std::env::var_os("NOVAST_CACHE_DIR").map(PathBuf::from).or_else(|| dirs::cache_dir().map(|d| d.join("novast")))?;
+fn cache_path(root: &Path, dir: Option<&Path>) -> Option<PathBuf> {
+    let base = match dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::var_os("NOVAST_CACHE_DIR").map(PathBuf::from).or_else(|| dirs::cache_dir().map(|d| d.join("novast")))?,
+    };
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     // FNV-1a: stable across toolchains, unlike std's hasher.
     let mut h: u64 = 0xcbf29ce484222325;
@@ -221,9 +224,22 @@ pub struct BuildStats {
 
 /// Build the index for a directory, reusing the on-disk cache for unchanged files.
 pub fn build(root: &Path, use_cache: bool) -> Result<(Index, BuildStats)> {
+    if use_cache {
+        build_with_cache(root, None)
+    } else {
+        build_inner(root, None)
+    }
+}
+
+/// Like `build`, with the cache in `dir` (default: `NOVAST_CACHE_DIR` or the user cache dir).
+pub fn build_with_cache(root: &Path, dir: Option<&Path>) -> Result<(Index, BuildStats)> {
+    let cpath = cache_path(root, dir);
+    build_inner(root, cpath)
+}
+
+fn build_inner(root: &Path, cpath: Option<PathBuf>) -> Result<(Index, BuildStats)> {
     let t0 = std::time::Instant::now();
     let found = discover(root);
-    let cpath = if use_cache { cache_path(root) } else { None };
     let mut cache: Cache = cpath
         .as_ref()
         .and_then(|p| std::fs::read(p).ok())

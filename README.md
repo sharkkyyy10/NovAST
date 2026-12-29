@@ -146,6 +146,38 @@ What encoding buys instead is recall at the same budget, because more definition
 
 Limits: `max` changes what the model reads. Whether a given model edits as well from aliased code as from plain code is not something this benchmark can measure without calling the model, which is why `safe` is the default.
 
+### Pull instead of push: measured
+
+Every context so far *pushes* code at the model. `novast pointer` (and MCP `novast_pointer`) sends something different: a small base context, plus a table of contents where each line costs a few tokens and carries the price of expanding it:
+
+```
+## more, on request (expand with file::Symbol; number = tokens it costs):
+src/heatmap.ts: generateHeatmap(64) unrelated(58)
+src/types.ts: Payload(22) Mode(14)
+```
+
+The model then calls `novast_expand` for only the entries it decides it needs. `novast bench --pager` replays 40 commits per repository. The table below uses a 1,000-token base and a 1,000-token table of contents:
+
+| Repository | Push, packed 4,000 | Pull, agent expands what it needs | Pull, learned model picks | Pull, blind top-8 |
+| :--- | :--- | :--- | :--- | :--- |
+| ComfyUI | 55.0% / 20.7% @ 3,907 | 47.2% / **41.0%** @ 3,599 | 22.7% @ 2,281 | 27.3% @ 4,754 |
+| text-generation-webui | 76.2% / 20.3% @ 3,888 | **78.5% / 59.5% @ 2,995** | 42.0% @ 2,045 | 51.4% @ 7,127 |
+| Rust / JS monorepo | 54.0% / 28.9% @ 3,700 | **63.6% / 46.5% @ 3,555** | 31.4% @ 1,606 | 39.9% @ 10,438 |
+| JS / TS CLI | 62.2% / 12.2% @ 3,891 | **67.8% / 47.3% @ 3,467** | 38.8% @ 1,955 | 47.0% @ 6,252 |
+
+(recall / edit-recall @ mean tokens sent). With a 2,500-token table of contents, the needs-aware agent beats *8,000* pushed tokens on three repositories, using 4,500–5,400 tokens.
+
+What this shows, and what it does not:
+- **The table of contents is the cheapest form of context there is.** It tells the model *what exists* for a few tokens per definition. When the agent expands exactly what the change needs, it beats pushing on recall in three of four repositories, at fewer tokens, and multiplies edit-recall by 2 to 4.
+- **That agent is an upper bound.** It knows the answer (what the commit touched). A pulling agent is only as good as its own judgment of the task.
+- **Nothing NovAST knows can stand in for that judgment.** Expanding by the learned model's P(need), or blindly taking the top entries, does far worse than pushing: whatever ranking knows, pushing already used. Pull pays off only when the model reading the request decides. That can't be measured here without calling a model, so `context` (push) stays the default and `pointer` is there for agents that plan.
+
+### Zero-token changes: measured
+
+`novast rename OLD NEW` (and MCP `novast_rename`) renames a definition everywhere it is used, from the syntax tree, with no model: 0 output tokens. It leaves strings and comments alone, refuses to rename onto an existing name, and rejects the batch if any file would gain a syntax error.
+
+`novast bench --mechanical` checks how much of real history such a tool covers. Across the four repositories, 8 of 768 commits (1.0%) changed nothing but identifiers. **None** of them was a rename of a definition. They were value choices: `False→True`, `png→svg`, one config key swapped for another. Those need a decision, not mechanics. So the rename tool reproduced 0 of them, and the honest conclusion is that zero-token codemods do not remove a measurable share of the token bill in these histories. The tool stays because it is useful and safe, not because it saves much.
+
 ## How it works
 
 1. **Index.** Tree-sitter parses every file not excluded by `.gitignore`, in parallel across all cores, into definitions: qualified names (`Server.handle`, `ns::Foo::run` → `ns.Foo.run`, Go receivers), spans that include `export`, decorators and doc comments, the body rows a signature view hides, and the names each definition references. The index is cached per file by size and modification time, so later runs only re-parse what changed.
@@ -176,6 +208,10 @@ novast context src/app.ts:42 --explain             # P(need)/P(edit) per definit
 novast context src/app.ts:42 --session s.json      # skip what s.json says was sent
 novast --compress max context src/app.ts:42        # aliases; `apply --session` expands them
 novast bench --compression                         # measure input/output token reduction
+novast pointer src/app.ts:42 --toc 1000            # small base + priced table of contents
+novast expand src/types.ts::Payload                # pull one entry
+novast rename oldName newName --dry-run            # syntax-aware rename, 0 model tokens
+novast bench --pager --mechanical                  # measure pull vs push, zero-token share
 novast map --budget 2000                           # most central definitions
 novast skeleton src/app.ts                         # bodies hidden
 novast symbol Server.handle                        # full source of a definition
@@ -205,7 +241,7 @@ export NOVAST_PROVIDER=anthropic     # optional, default: openai
 { "mcpServers": { "novast": { "command": "novast", "args": ["mcp"] } } }
 ```
 
-Tools: `novast_context` (with `coverage` and per-session delta, on by default), `novast_reset`, `novast_map`, `novast_skeleton`, `novast_symbol`, `novast_references`, `novast_apply` (reports signature drift). The server starts in the client's working directory; pass `--root <dir>` to choose another.
+Tools: `novast_context` (with `coverage` and per-session delta, on by default), `novast_pointer`, `novast_expand`, `novast_rename`, `novast_reset`, `novast_map`, `novast_skeleton`, `novast_symbol`, `novast_references`, `novast_apply` (reports signature drift). The server starts in the client's working directory; pass `--root <dir>` to choose another.
 
 ### VS Code
 

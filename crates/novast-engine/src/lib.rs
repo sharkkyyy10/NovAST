@@ -7,6 +7,7 @@
 
 pub mod alias;
 pub mod bench;
+pub mod codemod;
 pub mod config;
 pub mod context;
 pub mod git;

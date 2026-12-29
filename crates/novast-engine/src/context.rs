@@ -984,3 +984,101 @@ pub fn remember(seen: &mut HashMap<(String, String), u64>, c: &Context) {
         }
     }
 }
+
+/// One entry of a pointer context's table of contents.
+#[derive(Clone, Debug, Serialize)]
+pub struct TocEntry {
+    pub file: String,
+    pub symbol: String,
+    /// Tokens `expand` will spend to send it in full.
+    pub tokens: u32,
+    pub score: f64,
+    /// Learned probability that it is needed.
+    pub p_need: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Pointer {
+    /// The base context, then the table of contents.
+    pub text: String,
+    pub tokens: u32,
+    pub base: Context,
+    pub toc: Vec<TocEntry>,
+}
+
+pub const TOC_HEADER: &str = "## more, on request (expand with file::Symbol; number = tokens it costs):";
+
+/// Pull instead of push: a small base context (target and its closest code) plus a
+/// table of contents of the next most relevant definitions with their expansion cost.
+/// The model asks for what it needs with `expand`; nothing else is ever sent.
+pub fn pointer(ws: &Workspace, req: &Request, toc_budget: u32) -> Result<Pointer> {
+    let base = build(ws, req)?;
+    let prep = prepare(ws, req)?;
+    let shown: HashSet<(&str, &str)> = base.included.iter().map(|i| (i.file.as_str(), i.symbol.as_str())).collect();
+    let mut entries: Vec<TocEntry> = Vec::new();
+    for (i, &(id, score)) in prep.scored.iter().enumerate() {
+        let s = ws.index.sym(id);
+        let f = ws.index.file(id);
+        if shown.contains(&(f.path.as_str(), s.qual.as_str())) || s.kind == SymKind::Container {
+            continue;
+        }
+        let Some(t) = ws.text(id.0) else { continue };
+        let p_need = ws.config.model.p_need(&prep.features[i]);
+        entries.push(TocEntry { file: f.path.clone(), symbol: s.qual.clone(), tokens: t.cost(s.start_row, s.end_row), score, p_need });
+    }
+    // Grouped by file, `path: A(12) B.c(40)`, added in rank order while the TOC budget lasts.
+    let mut picked: Vec<TocEntry> = Vec::new();
+    let render_toc = |picked: &[TocEntry]| -> String {
+        let mut by: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for e in picked {
+            by.entry(e.file.as_str()).or_default().push(format!("{}({})", e.symbol, e.tokens));
+        }
+        let mut out = format!("\n{TOC_HEADER}\n");
+        for (f, v) in by {
+            out.push_str(&format!("{f}: {}\n", v.join(" ")));
+        }
+        out
+    };
+    for e in entries {
+        picked.push(e);
+        if ws.tok.count(&render_toc(&picked)) > toc_budget {
+            picked.pop();
+            break;
+        }
+    }
+    let toc_text = if picked.is_empty() { String::new() } else { render_toc(&picked) };
+    let text = format!("{}{}", base.text, toc_text);
+    let tokens = ws.tok.count(&text);
+    Ok(Pointer { text, tokens, base, toc: picked })
+}
+
+/// Full source of `file::Symbol` handles from a table of contents.
+pub fn expand(ws: &Workspace, handles: &[String]) -> (String, u32, Vec<String>) {
+    let mut out = String::new();
+    let mut missing = Vec::new();
+    for h in handles {
+        let Some((file, qual)) = h.split_once("::") else {
+            missing.push(h.clone());
+            continue;
+        };
+        let hits: Vec<SymId> =
+            ws.index.lookup(qual, Some(file)).into_iter().filter(|id| ws.index.sym(*id).qual == qual.replace("::", ".")).collect();
+        let Some(&id) = hits.first() else {
+            missing.push(h.clone());
+            continue;
+        };
+        let s = ws.index.sym(id);
+        let Some(t) = ws.text(id.0) else {
+            missing.push(h.clone());
+            continue;
+        };
+        let mut mask = vec![false; t.rows() as usize];
+        for r in s.start_row..=s.end_row.min(t.rows().saturating_sub(1)) {
+            mask[r as usize] = true;
+        }
+        out.push_str(&format!("## {file} ({qual})\n"));
+        render_rows(&t, &mask, false, &mut out);
+    }
+    let tokens = ws.tok.count(&out);
+    (out, tokens, missing)
+}

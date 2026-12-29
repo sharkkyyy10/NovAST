@@ -149,3 +149,30 @@ pub fn compression_text(c: &novast_engine::bench::CompressionReport) -> String {
     }
     out
 }
+
+pub fn pager_text(p: &novast_engine::bench::PagerReport) -> String {
+    let mut out = format!(
+        "\nPull vs push ({} commits; pointer = {}-token base + {}-token table of contents):\n",
+        p.cases, p.base_budget, p.toc_budget
+    );
+    out.push_str("method                      recall  edit-recall  tokens sent\n");
+    for s in &p.scores {
+        out.push_str(&format!("{:<26}  {:>5.1}%  {:>10.1}%  {:>11.0}\n", s.method, s.recall * 100.0, s.edit_recall * 100.0, s.mean_tokens));
+    }
+    out.push_str("oracle agent = expands exactly what the commit needed (upper bound for a pulling agent).\n");
+    out
+}
+
+pub fn mechanical_text(m: &novast_engine::bench::MechanicalReport) -> String {
+    let mut out = format!(
+        "\nIdentifier-only changes: {} of {} commits changed nothing but identifiers ({:.1}%); `novast rename` reproduced {} of them byte for byte.\n",
+        m.renames,
+        m.scanned,
+        100.0 * m.renames as f64 / m.scanned.max(1) as f64,
+        m.reproduced
+    );
+    for e in m.examples.iter().take(10) {
+        out.push_str(&format!("  {e}\n"));
+    }
+    out
+}

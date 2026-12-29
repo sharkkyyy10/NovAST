@@ -972,3 +972,192 @@ pub fn compression(root: &Path, cases: &mut [Case], budget: u32) -> CompressionR
     }
     CompressionReport { budget, cases: cases.len(), repo_tokens, levels, output: output_savings(&top, cases) }
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PagerScore {
+    pub method: String,
+    pub recall: f64,
+    pub edit_recall: f64,
+    /// Mean tokens actually sent per case (base + table of contents + expansions).
+    pub mean_tokens: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PagerReport {
+    pub base_budget: u32,
+    pub toc_budget: u32,
+    pub cases: usize,
+    pub scores: Vec<PagerScore>,
+}
+
+fn shown_from(ctx: &context::Context, extra: &[(String, String)]) -> Shown {
+    let mut syms = HashMap::new();
+    let mut names = HashSet::new();
+    for i in &ctx.included {
+        syms.insert((i.file.clone(), i.symbol.clone()), i.mode);
+        names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
+    }
+    for (f, q) in extra {
+        syms.insert((f.clone(), q.clone()), Mode::Full);
+        names.insert(q.rsplit('.').next().unwrap_or(q).to_string());
+    }
+    Shown { syms, names, tokens: ctx.tokens, ms: 0.0, coverage: None }
+}
+
+/// (method, covered, needs, edits shown full, edits, tokens)
+type PagerRow = (String, usize, usize, usize, usize, u32);
+
+/// Pull-based context: a small base plus a table of contents, then expansions.
+/// `oracle` expands exactly the entries the commit needed (the best an agent can do);
+/// `top-k` expands the first k entries blindly (a lazy agent).
+pub fn pager(cases: &[Case], base_budget: u32, toc_budget: u32, packed: &[u32]) -> PagerReport {
+    let rows: Vec<Vec<PagerRow>> = cases
+        .par_iter()
+        .filter_map(|c| {
+            let mut req = Request::new(c.file.clone(), c.line, base_budget);
+            req.history_from = c.position;
+            let p = context::pointer(&c.ws, &req, toc_budget).ok()?;
+            let mut out = Vec::new();
+            let mut push = |name: String, extra: Vec<(String, String)>, cost: u32| {
+                let (cov, need, ef, en) = score_case(c, &shown_from(&p.base, &extra));
+                out.push((name, cov, need, ef, en, p.tokens + cost));
+            };
+            push("pointer, no expansion".into(), Vec::new(), 0);
+            let used: HashSet<&str> = c.used.iter().map(String::as_str).collect();
+            let modified: HashSet<(&str, &str)> = c.modified.iter().map(|(f, q)| (f.as_str(), q.as_str())).collect();
+            let mut want = Vec::new();
+            let mut cost = 0;
+            let mut got_name: HashSet<&str> = HashSet::new();
+            for e in &p.toc {
+                let leaf = e.symbol.rsplit('.').next().unwrap_or(&e.symbol);
+                let needed = modified.contains(&(e.file.as_str(), e.symbol.as_str())) || (used.contains(leaf) && got_name.insert(leaf));
+                if needed {
+                    want.push((e.file.clone(), e.symbol.clone()));
+                    cost += e.tokens + 8; // handle in the request + file header in the reply
+                }
+            }
+            push("pointer + oracle agent".into(), want, cost);
+            // A model-guided agent: expands what the learned model thinks is likely needed.
+            for th in [0.25f64, 0.15] {
+                let take: Vec<&context::TocEntry> = p.toc.iter().filter(|e| e.p_need >= th).collect();
+                let cost: u32 = take.iter().map(|e| e.tokens + 8).sum();
+                push(format!("pointer + p≥{th:.2} agent"), take.iter().map(|e| (e.file.clone(), e.symbol.clone())).collect(), cost);
+            }
+            for k in [3usize, 8] {
+                let take: Vec<&context::TocEntry> = p.toc.iter().take(k).collect();
+                let cost: u32 = take.iter().map(|e| e.tokens + 8).sum();
+                push(format!("pointer + top-{k} agent"), take.iter().map(|e| (e.file.clone(), e.symbol.clone())).collect(), cost);
+            }
+            for &b in packed {
+                let mut r = Request::new(c.file.clone(), c.line, b);
+                r.history_from = c.position;
+                if let Ok(ctx) = context::build(&c.ws, &r) {
+                    let (cov, need, ef, en) = score_case(c, &shown_from(&ctx, &[]));
+                    out.push((format!("push, packed {b}"), cov, need, ef, en, ctx.tokens));
+                }
+            }
+            Some(out)
+        })
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut agg: HashMap<String, (usize, usize, usize, usize, f64, usize)> = HashMap::new();
+    for r in &rows {
+        for (m, cov, need, ef, en, t) in r {
+            if !order.contains(m) {
+                order.push(m.clone());
+            }
+            let a = agg.entry(m.clone()).or_default();
+            a.0 += cov;
+            a.1 += need;
+            a.2 += ef;
+            a.3 += en;
+            a.4 += *t as f64;
+            a.5 += 1;
+        }
+    }
+    let scores = order
+        .into_iter()
+        .map(|m| {
+            let a = agg[&m];
+            PagerScore {
+                method: m,
+                recall: a.0 as f64 / a.1.max(1) as f64,
+                edit_recall: a.2 as f64 / a.3.max(1) as f64,
+                mean_tokens: a.4 / a.5.max(1) as f64,
+            }
+        })
+        .collect();
+    PagerReport { base_budget, toc_budget, cases: rows.len(), scores }
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct MechanicalReport {
+    /// Commits looked at (touching 1–12 existing source files).
+    pub scanned: usize,
+    /// Commits whose whole change is a consistent identifier renaming.
+    pub renames: usize,
+    /// Of those, single-name renames `novast rename` reproduced byte for byte.
+    pub reproduced: usize,
+    pub examples: Vec<String>,
+}
+
+/// How much of the history needed no model: pure renames, and whether the codemod
+/// reproduces them exactly from the parent tree.
+pub fn mechanical(root: &Path, max_commits: usize, config: &Config) -> Result<MechanicalReport> {
+    let top: PathBuf = git::toplevel(root).ok_or_else(|| anyhow::anyhow!("{} is not a git repository", root.display()))?;
+    let history = Arc::new(History::load(&top, max_commits));
+    let mut cache = BlobCache::default();
+    let mut rep = MechanicalReport::default();
+    for (commit, files) in &history.commits {
+        let code: Vec<&String> = files.iter().filter(|f| Lang::from_path(Path::new(f)).is_some() && !is_vendored(f)).collect();
+        if code.is_empty() || code.len() > 12 {
+            continue;
+        }
+        let parent = format!("{commit}^");
+        let mut pairs = Vec::new();
+        let mut ok = true;
+        for f in &code {
+            match (git::git(&top, &["show", &format!("{parent}:{f}")]), git::git(&top, &["show", &format!("{commit}:{f}")])) {
+                (Ok(a), Ok(b)) => pairs.push(((*f).clone(), a, b)),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        rep.scanned += 1;
+        let Some(map) = crate::codemod::detect_rename(&pairs) else { continue };
+        rep.renames += 1;
+        let short = &commit[..8.min(commit.len())];
+        let names: Vec<String> = map.iter().map(|(a, b)| format!("{a}→{b}")).collect();
+        if map.len() != 1 {
+            rep.examples.push(format!("{short} {} names at once ({}): not attempted", map.len(), names.join(", ")));
+            continue;
+        }
+        let (old, new) = map.iter().next().unwrap();
+        let Ok((index, src)) = snapshot(&top, &parent, &mut cache) else { continue };
+        let ws = Workspace::from_parts(top.clone(), index, Arc::new(src), config.clone(), history.clone());
+        let plan = match crate::codemod::rename(&ws, old, new, None) {
+            Ok(p) => p,
+            Err(e) => {
+                rep.examples.push(format!("{short} {old}→{new}: not reproduced ({e})"));
+                continue;
+            }
+        };
+        let want: HashMap<&str, &str> = pairs.iter().map(|(f, _, b)| (f.as_str(), b.as_str())).collect();
+        let exact = !plan.changes.is_empty()
+            && plan.changes.iter().all(|c| want.get(c.path.as_str()) == Some(&c.after.as_str()))
+            && want.keys().all(|f| plan.changes.iter().any(|c| c.path == *f));
+        if exact {
+            rep.reproduced += 1;
+            rep.examples.push(format!("{short} {old}→{new}: reproduced exactly ({} files)", plan.changes.len()));
+        } else {
+            let touched: Vec<&str> = plan.changes.iter().map(|c| c.path.as_str()).collect();
+            rep.examples.push(format!("{short} {old}→{new}: differs (tool touched {} files, commit {})", touched.len(), want.len()));
+        }
+    }
+    Ok(rep)
+}

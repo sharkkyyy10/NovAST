@@ -226,9 +226,9 @@ fn weave_rejects_bad_targets() {
 #[test]
 fn cache_round_trip_is_identical() {
     let dir = project();
-    std::env::set_var("NOVAST_CACHE_DIR", dir.path().join(".cache-rt"));
-    let (a, s1) = novast_engine::index::build(dir.path(), true).unwrap();
-    let (b, s2) = novast_engine::index::build(dir.path(), true).unwrap();
+    let cache = dir.path().join(".cache-rt");
+    let (a, s1) = novast_engine::index::build_with_cache(dir.path(), Some(&cache)).unwrap();
+    let (b, s2) = novast_engine::index::build_with_cache(dir.path(), Some(&cache)).unwrap();
     assert_eq!(s1.parsed, 4);
     assert_eq!(s2.parsed, 0);
     assert_eq!(s2.reused, 4);
@@ -389,4 +389,40 @@ fn edit_symbol_and_tolerant_matching() {
     assert!(weave::plan(&ws, &e).unwrap_err().to_string().contains("matched 12 times"));
     let e = vec![Edit::EditSymbol { file: None, symbol: "main".into(), find: "not there".into(), replace: "x".into() }];
     assert!(weave::plan(&ws, &e).unwrap_err().to_string().contains("was not found inside `main`"));
+}
+
+#[test]
+fn rename_is_syntax_aware_and_guarded() {
+    let dir = project();
+    write(dir.path(), "src/notes.ts", "// generateHeatmap is mentioned here\nexport const label = 'generateHeatmap';\n");
+    let ws = open(&dir);
+    let plan = novast_engine::codemod::rename(&ws, "generateHeatmap", "buildHeatmap", None).unwrap();
+    let paths: Vec<&str> = plan.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/heatmap.ts", "src/proxy.ts"]);
+    let proxy = &plan.changes[1].after;
+    assert!(proxy.contains("import { buildHeatmap } from './heatmap';") && proxy.contains("const heatmap = buildHeatmap(code, line);"));
+    assert!(!plan.changes.iter().any(|c| c.after.contains("generateHeatmap(")));
+    // Strings and comments are untouched (the notes file is not even a reference).
+    assert!(!paths.contains(&"src/notes.ts"));
+    assert!(novast_engine::codemod::rename(&ws, "nope", "x", None).unwrap_err().contains("no definition"));
+    assert!(novast_engine::codemod::rename(&ws, "unrelated", "Proxy", None).unwrap_err().contains("already defined"));
+    assert!(novast_engine::codemod::rename(&ws, "unrelated", "1bad", None).unwrap_err().contains("plain identifiers"));
+}
+
+#[test]
+fn pointer_offers_and_expand_delivers() {
+    let dir = verbose_project();
+    let ws = open(&dir);
+    let rows = fs::read_to_string(dir.path().join("src/conf.ts")).unwrap().lines().count() as u32;
+    let p = context::pointer(&ws, &Request::new("src/conf.ts", rows - 2, 250), 300).unwrap();
+    assert!(p.text.contains(context::TOC_HEADER), "{}", p.text);
+    assert!(!p.toc.is_empty());
+    assert_eq!(p.tokens, ws.tok.count(&p.text));
+    let shown: Vec<(String, String)> = p.base.included.iter().map(|i| (i.file.clone(), i.symbol.clone())).collect();
+    assert!(p.toc.iter().all(|e| !shown.contains(&(e.file.clone(), e.symbol.clone()))), "TOC never repeats what was sent");
+    let handle = format!("{}::{}", p.toc[0].file, p.toc[0].symbol);
+    let (text, tokens, missing) = context::expand(&ws, &[handle, "src/x.ts::Nope".into()]);
+    assert!(text.contains(&format!("## {} ({})", p.toc[0].file, p.toc[0].symbol)));
+    assert!(tokens > 0);
+    assert_eq!(missing, vec!["src/x.ts::Nope".to_string()]);
 }

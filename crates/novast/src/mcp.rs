@@ -27,6 +27,29 @@ fn tools() -> Value {
             }, "required": ["file", "line"]}
         },
         {
+            "name": "novast_pointer",
+            "description": "Pull instead of push: the definition at the cursor and its closest code, plus a table of contents of further relevant definitions with the tokens each costs. Call novast_expand for only the entries you need.",
+            "inputSchema": {"type": "object", "properties": {
+                "file": {"type": "string"}, "line": {"type": "integer", "minimum": 1},
+                "budget": {"type": "integer", "minimum": 200, "default": 1000},
+                "toc": {"type": "integer", "minimum": 50, "default": 300}
+            }, "required": ["file", "line"]}
+        },
+        {
+            "name": "novast_expand",
+            "description": "Full source of definitions named as `file::Symbol` (as listed by novast_pointer).",
+            "inputSchema": {"type": "object", "properties": {"handles": {"type": "array", "items": {"type": "string"}}}, "required": ["handles"]}
+        },
+        {
+            "name": "novast_rename",
+            "description": "Rename an identifier everywhere it is used, from the syntax tree, with no model involved (strings and comments untouched; rejected if any file would gain a syntax error). Costs no output tokens.",
+            "inputSchema": {"type": "object", "properties": {
+                "old": {"type": "string"}, "new": {"type": "string"},
+                "file": {"type": "string", "description": "Which definition, if the name is defined in several files"},
+                "dry_run": {"type": "boolean", "default": false}
+            }, "required": ["old", "new"]}
+        },
+        {
             "name": "novast_reset",
             "description": "Forget what this session has already sent (use after the conversation context was cleared).",
             "inputSchema": {"type": "object", "properties": {}}
@@ -105,6 +128,36 @@ fn call(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Res
             }
             let cov = c.coverage.map(|x| format!(", ~{:.0}% expected coverage", x * 100.0)).unwrap_or_default();
             Ok(format!("{}\n[{} / {} tokens{cov}]", c.text.trim_end(), c.tokens, c.budget))
+        }
+        "novast_pointer" => {
+            let file = ws.rel(arg_str(args, "file")?);
+            let line = args.get("line").and_then(Value::as_u64).ok_or("missing integer argument `line`")? as u32;
+            let req = Request::new(file, line, args.get("budget").and_then(Value::as_u64).unwrap_or(1000) as u32);
+            let p = context::pointer(ws, &req, args.get("toc").and_then(Value::as_u64).unwrap_or(300) as u32).map_err(|e| e.to_string())?;
+            Ok(p.text)
+        }
+        "novast_expand" => {
+            let handles: Vec<String> = args
+                .get("handles")
+                .and_then(Value::as_array)
+                .ok_or("missing array argument `handles`")?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let (text, _, missing) = context::expand(ws, &handles);
+            if text.is_empty() {
+                return Err(format!("not found: {}", missing.join(", ")));
+            }
+            Ok(if missing.is_empty() { text } else { format!("{text}\nnot found: {}", missing.join(", ")) })
+        }
+        "novast_rename" => {
+            let file = args.get("file").and_then(Value::as_str).map(|f| ws.rel(f));
+            let plan = novast_engine::codemod::rename(ws, arg_str(args, "old")?, arg_str(args, "new")?, file.as_deref())?;
+            if !args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                weave::write(ws, &plan.changes).map_err(|e| e.to_string())?;
+            }
+            let diffs: String = plan.changes.iter().map(|c| c.diff.as_str()).collect();
+            Ok(format!("{} occurrences in {} file(s)\n{diffs}", plan.occurrences, plan.changes.len()))
         }
         "novast_reset" => {
             let n = sess.seen.len();

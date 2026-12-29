@@ -109,7 +109,18 @@ fn mcp_session() {
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["novast_context", "novast_reset", "novast_map", "novast_skeleton", "novast_symbol", "novast_references", "novast_apply"]
+        vec![
+            "novast_context",
+            "novast_pointer",
+            "novast_expand",
+            "novast_rename",
+            "novast_reset",
+            "novast_map",
+            "novast_skeleton",
+            "novast_symbol",
+            "novast_references",
+            "novast_apply"
+        ]
     );
     let ctx = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"novast_context","arguments":{"file":"src/app.ts","line":6,"budget":400}}})).unwrap();
     assert_eq!(ctx["result"]["isError"], false);
@@ -227,18 +238,27 @@ fn edit_without_configuration_explains() {
 #[test]
 fn bridge_requires_token_and_local_host() {
     let dir = project();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut child = novast(dir.path()).args(["serve", "--port", &port.to_string()]).stderr(Stdio::piped()).spawn().unwrap();
-    // wait for it to listen
-    let mut ready = false;
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            ready = true;
-            break;
+    // Start the bridge and wait for its own "listening" line. A free port can be taken by a
+    // parallel test between probing and binding, so retry on a fresh port if it fails.
+    let (mut child, port) = 'start: {
+        for _ in 0..5 {
+            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let mut child = novast(dir.path()).args(["serve", "--port", &port.to_string()]).stderr(Stdio::piped()).spawn().unwrap();
+            let mut err = BufReader::new(child.stderr.take().unwrap());
+            let mut line = String::new();
+            if err.read_line(&mut line).unwrap_or(0) > 0 && line.contains("novast bridge on") {
+                // keep draining stderr so the child never blocks on a full pipe
+                std::thread::spawn(move || {
+                    let mut sink = String::new();
+                    let _ = err.read_to_string(&mut sink);
+                });
+                break 'start (child, port);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(ready);
+        panic!("bridge did not start");
+    };
     let out = novast(dir.path()).arg("token").output().unwrap();
     let token = String::from_utf8(out.stdout).unwrap().lines().last().unwrap().trim().to_string();
     assert_eq!(token.len(), 48);
@@ -364,4 +384,19 @@ fn edit_loop_expands_aliases_from_the_model() {
     let sent = h.join().unwrap();
     assert!(sent[0]["messages"][1]["content"].as_str().unwrap().contains("## aliases: "));
     assert!(std::fs::read_to_string(dir.path().join("src/req.ts")).unwrap().contains("  return incomingRequestDescriptor.toUpperCase();"));
+}
+
+#[test]
+fn rename_and_pointer_commands() {
+    let dir = project();
+    let out = novast(dir.path()).args(["pointer", "src/app.ts:6", "--budget", "200", "--toc", "200"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = novast(dir.path()).args(["expand", "src/math.ts::add"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("return a + b;"));
+    let out = novast(dir.path()).args(["rename", "add", "sum"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.contains("0 model tokens"), "{err}");
+    assert!(std::fs::read_to_string(dir.path().join("src/app.ts")).unwrap().contains("import { sum } from './math';"));
+    assert!(std::fs::read_to_string(dir.path().join("src/app.ts")).unwrap().contains("t = sum(t, x);"));
+    assert!(std::fs::read_to_string(dir.path().join("src/math.ts")).unwrap().starts_with("export function sum("));
 }

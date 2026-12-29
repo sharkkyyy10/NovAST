@@ -121,6 +121,12 @@ enum Cmd {
         /// Also measure compression levels and output-token savings (at the middle budget)
         #[arg(long)]
         compression: bool,
+        /// Also measure pull-based (pointer) context against pushed context
+        #[arg(long)]
+        pager: bool,
+        /// Also count commits that were pure renames and check `rename` reproduces them
+        #[arg(long)]
+        mechanical: bool,
         #[arg(long)]
         json: bool,
     },
@@ -133,6 +139,30 @@ enum Cmd {
         /// Write the model here (TOML `[model]` section; default: print it)
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Pull-based context: small base + table of contents with expansion costs
+    Pointer {
+        target: String,
+        #[arg(short, long, default_value_t = 1000)]
+        budget: u32,
+        /// Tokens for the table of contents
+        #[arg(long, default_value_t = 300)]
+        toc: u32,
+    },
+    /// Full source of `file::Symbol` handles from a pointer context
+    Expand {
+        #[arg(required = true, num_args = 1..)]
+        handles: Vec<String>,
+    },
+    /// Rename an identifier everywhere it is used, from the syntax tree (no model, 0 tokens)
+    Rename {
+        old: String,
+        new: String,
+        /// Which definition, when the name is defined in several files
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Model Context Protocol server on stdio
     Mcp,
@@ -349,7 +379,7 @@ fn run() -> Result<()> {
                 eprintln!("[novast] wrote {} file(s) after {} attempt(s)", outcome.changes.len(), outcome.attempts);
             }
         }
-        Cmd::Bench { commits, budgets, tune, write, model, sessions, compression, json } => {
+        Cmd::Bench { commits, budgets, tune, write, model, sessions, compression, pager, mechanical, json } => {
             let root = root_for(&cli.root, None);
             let mut config = Config::load(&root)?;
             if let Some(c) = cli.compress {
@@ -384,19 +414,31 @@ fn run() -> Result<()> {
             } else {
                 None
             };
+            let pg: Vec<bench::PagerReport> = if *pager {
+                [300, 1000, 2500].iter().map(|&t| bench::pager(&cases, 1000, t, if t == 300 { budgets } else { &[] })).collect()
+            } else {
+                Vec::new()
+            };
+            let mech = if *mechanical { Some(bench::mechanical(&root, 400, &config)?) } else { None };
             let sess: Vec<bench::SessionScore> =
                 if *sessions { budgets.iter().map(|&b| bench::sessions(&cases, b)).collect() } else { Vec::new() };
             if *json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &serde_json::json!({"report": rep, "tune": tuned, "sessions": sess, "compression": comp})
+                        &serde_json::json!({"report": rep, "tune": tuned, "sessions": sess, "compression": comp, "pager": pg, "mechanical": mech})
                     )?
                 );
             } else {
                 print!("{}", report::bench_table(&rep));
                 if let Some(c) = &comp {
                     print!("{}", report::compression_text(c));
+                }
+                for p in &pg {
+                    print!("{}", report::pager_text(p));
+                }
+                if let Some(m) = &mech {
+                    print!("{}", report::mechanical_text(m));
                 }
                 if !sess.is_empty() {
                     println!("\nSessions (visit every hunk of the target file in turn; union of what was shown):");
@@ -438,6 +480,37 @@ fn run() -> Result<()> {
                     eprintln!("[novast] wrote {}", p.display());
                 }
                 None => print!("{text}"),
+            }
+        }
+        Cmd::Pointer { target, budget, toc } => {
+            let (file, line) = split_target(target)?;
+            let ws = open(&cli, Some(&file))?;
+            let p = context::pointer(&ws, &Request::new(ws.rel(&file), line, *budget), *toc)?;
+            print!("{}", p.text);
+            let all: u32 = p.toc.iter().map(|e| e.tokens).sum();
+            eprintln!("[novast] {} tokens sent; {} more definitions offered ({} tokens if all were pushed)", p.tokens, p.toc.len(), all);
+        }
+        Cmd::Expand { handles } => {
+            let ws = open(&cli, None)?;
+            let (text, tokens, missing) = context::expand(&ws, handles);
+            print!("{text}");
+            for m in &missing {
+                eprintln!("[novast] not found: {m}");
+            }
+            eprintln!("[novast] {tokens} tokens");
+        }
+        Cmd::Rename { old, new, file, dry_run } => {
+            let ws = open(&cli, file.as_deref())?;
+            let f = file.as_ref().map(|f| ws.rel(f));
+            let plan = novast_engine::codemod::rename(&ws, old, new, f.as_deref()).map_err(anyhow::Error::msg)?;
+            for c in &plan.changes {
+                print!("{}", c.diff);
+            }
+            if *dry_run {
+                eprintln!("[novast] dry run: {} occurrences in {} file(s), 0 model tokens", plan.occurrences, plan.changes.len());
+            } else {
+                weave::write(&ws, &plan.changes)?;
+                eprintln!("[novast] renamed {} occurrences in {} file(s), 0 model tokens", plan.occurrences, plan.changes.len());
             }
         }
         Cmd::Mcp => mcp::serve(&root_for(&cli.root, None))?,
