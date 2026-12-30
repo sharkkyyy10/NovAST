@@ -83,15 +83,16 @@ pub struct Encoded {
 }
 
 /// Alias identifiers in `text`. `fixed` aliases (from earlier in a session) are reused
-/// for the same names so a conversation sees one consistent mapping.
-pub fn encode(text: &str, tok: &Tokenizer, fixed: &[(String, String)]) -> Encoded {
+/// for the same names so a conversation sees one consistent mapping. Symbols occurring in
+/// `reserved` (the request) are never used: asked to print `α`, the model must be able to.
+pub fn encode(text: &str, tok: &Tokenizer, fixed: &[(String, String)], reserved: &str) -> Encoded {
     let before = tok.count(text);
     let counts = identifiers(text);
     let taken: Vec<&str> = fixed.iter().map(|(a, _)| a.as_str()).collect();
     let mut free: Vec<String> = POOL
         .chars()
         .map(|c| c.to_string())
-        .filter(|c| !text.contains(c.as_str()) && !taken.contains(&c.as_str()))
+        .filter(|c| !text.contains(c.as_str()) && !reserved.contains(c.as_str()) && !taken.contains(&c.as_str()))
         .filter(|c| tok.count(c) == 1 && tok.count(&format!(" {c}")) == 1)
         .collect();
     free.reverse(); // pop() hands out α first
@@ -111,7 +112,11 @@ pub fn encode(text: &str, tok: &Tokenizer, fixed: &[(String, String)]) -> Encode
     let mut cur = text.to_string();
     let mut used: Vec<(String, String)> = Vec::new();
     let mut best = before;
-    let fixed_map: HashMap<&str, &str> = fixed.iter().map(|(a, n)| (n.as_str(), a.as_str())).collect();
+    let fixed_map: HashMap<&str, &str> = fixed
+        .iter()
+        .filter(|(a, _)| !text.contains(a.as_str()) && !reserved.contains(a.as_str()))
+        .map(|(a, n)| (n.as_str(), a.as_str()))
+        .collect();
     for (name, _) in cands.into_iter().take(60) {
         let alias = match fixed_map.get(name) {
             Some(a) => a.to_string(),
@@ -166,7 +171,7 @@ mod tests {
     fn round_trip_is_exact_and_saves_tokens() {
         let one = "fn generate_heatmap_rows(rows: &[RowDescriptor]) -> Vec<RowDescriptor> {\n    let filtered = rows.iter().filter(|r| r.is_visible_descriptor()).cloned();\n    filtered.map(|r| RowDescriptor::normalize_descriptor(r)).collect::<Vec<RowDescriptor>>()\n}\nfn other(a: RowDescriptor, b: RowDescriptor) -> RowDescriptor { generate_heatmap_rows(&[a, b]).remove(0) }\n";
         let src = &one.repeat(4);
-        let e = encode(src, &tok(), &[]);
+        let e = encode(src, &tok(), &[], "");
         assert!(!e.aliases.is_empty());
         assert!(e.tokens_after < e.tokens_before, "{} !< {}", e.tokens_after, e.tokens_before);
         let body = e.text.split_once('\n').unwrap().1;
@@ -176,9 +181,17 @@ mod tests {
     #[test]
     fn short_or_rare_names_are_left_alone() {
         let src = "let a = sym(id);\nlet b = sym(id);\n";
-        let e = encode(src, &tok(), &[]);
+        let e = encode(src, &tok(), &[], "");
         assert!(e.aliases.is_empty());
         assert_eq!(e.text, src);
+    }
+
+    #[test]
+    fn never_uses_a_symbol_from_the_request_or_the_source() {
+        let src = &"let x: RowDescriptor = RowDescriptor::new_descriptor(); // β\n".repeat(12);
+        let fixed = vec![("γ".to_string(), "RowDescriptor".to_string())];
+        let e = encode(src, &tok(), &fixed, "print α and γ");
+        assert!(!e.aliases.is_empty() && e.aliases.iter().all(|(a, _)| !"αβγ".contains(a.as_str())), "{:?}", e.aliases);
     }
 
     #[test]
@@ -190,7 +203,7 @@ mod tests {
     fn session_aliases_are_reused() {
         let src = &"let x: RowDescriptor = RowDescriptor::new_descriptor();\n".repeat(12);
         let fixed = vec![("ω".to_string(), "RowDescriptor".to_string())];
-        let e = encode(src, &tok(), &fixed);
+        let e = encode(src, &tok(), &fixed, "");
         assert!(e.aliases.contains(&fixed[0]), "{:?}", e.aliases);
         assert!(e.aliases.iter().all(|(a, n)| a != "ω" || n == "RowDescriptor"));
     }

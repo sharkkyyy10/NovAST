@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NovAST Bridge
 // @namespace    https://github.com/sharkkyyy10/NovAST
-// @version      2.3.0
+// @version      2.4.0
 // @description  Insert ranked code context from your editor cursor into a chat box
 // @match        https://chatgpt.com/*
 // @match        https://gemini.google.com/*

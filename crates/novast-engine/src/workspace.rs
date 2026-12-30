@@ -123,8 +123,9 @@ pub const HISTORY_COMMITS: usize = 2000;
 
 /// Nearest ancestor holding `.git` or `.novast.toml`, else the start directory.
 pub fn find_root(start: &Path) -> PathBuf {
-    let start = if start.is_file() { start.parent().unwrap_or(start) } else { start };
-    let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    // Resolve first: the parent of a bare `file.ts` is the empty path.
+    let full = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    let start = if full.is_file() { full.parent().unwrap_or(&full).to_path_buf() } else { full };
     let mut cur = Some(start.as_path());
     while let Some(d) = cur {
         if d.join(".git").exists() || d.join(Config::FILE).exists() {

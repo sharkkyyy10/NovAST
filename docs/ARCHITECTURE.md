@@ -65,7 +65,7 @@ Under `max`, the rendered context is aliased. Identifiers that are long enough a
 
 ## Weave (`weave.rs`)
 
-`edit_symbol` and `replace` first look for an exact, unique match (inside the definition's span for `edit_symbol`). Failing that, they match on trimmed significant lines, skipping blank and comment-only lines in the file, so text copied from compressed context still applies. Edits resolve symbols by qualified name, or by bare name when unique, against a fresh parse of the current file. They become byte splices, which are checked for overlap and applied in reverse order. The result is re-parsed: if the ERROR/MISSING node count rises, the batch is rejected with locations and source lines, and nothing is written. Indentation is re-applied from the target's line. Writes go to a temp file in the same directory and are renamed into place, keeping permissions.
+`edit_symbol` and `replace` first look for an exact, unique match (inside the definition's span for `edit_symbol`). Failing that, they match on trimmed significant lines, skipping blank and comment-only lines in the file, so text copied from compressed context still applies. Edits resolve symbols by qualified name, or by bare name when unique, against a fresh parse of the current file. They become byte splices, which are checked for overlap and applied in reverse order. The result is re-parsed: if the ERROR/MISSING node count rises, the batch is rejected with locations and source lines, and nothing is written. Indentation is re-applied from the target's line. Paths are checked for `.git` and symbolic links when planning and again when writing. `write` re-reads every file and refuses if one no longer matches what the edit was planned on, stages all new contents in temp files beside their targets, renames them into place keeping permissions, and restores everything if a rename fails.
 
 ## Model (`model.rs`, `prior.rs`)
 
@@ -80,6 +80,16 @@ Expected coverage = calibrate( Σ P(need) over shown or already-seen candidates 
 ## Sessions
 
 Each `Included` carries an FNV hash of the definition's text. A session (MCP server state, or `--session` file) remembers full-body items. Later requests drop candidates whose hash matches, count their probability mass as covered, reserve room for a one-line note listing them, and repack the freed budget.
+
+## Task (`task.rs`)
+
+Text is split into subwords (camelCase, snake_case, punctuation), lowercased, lightly stemmed, and filtered by a small stop list.
+
+`by_words` splits each *distinct* name once, then fans matches out to the definitions that carry or reference it. A word's weight is its inverse frequency over definitions; names count 1, paths 0.5, references 0.3, and an identifier quoted verbatim in the task outweighs everything. `by_memory` compares the task with past commit subjects by shared inverse-frequency mass, normalized by both lengths. Task words that history has never seen are ignored, because real requests are wordier than subjects. The 15 nearest commits vote for the files they changed.
+
+`locate` adds the two, each scaled to 1, per file. With `--task`, both also seed the random walk with a small share of the restart mass (0.05 each).
+
+`missing` scores a file by the Wilson lower bound of P(file changed | a touched file changed), so four coincidences out of four count for less than forty out of forty.
 
 ## Drift (`weave::drift`)
 

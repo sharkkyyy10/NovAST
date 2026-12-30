@@ -114,6 +114,8 @@ fn mcp_session() {
             "novast_pointer",
             "novast_expand",
             "novast_rename",
+            "novast_locate",
+            "novast_missing",
             "novast_reset",
             "novast_map",
             "novast_skeleton",
@@ -399,4 +401,38 @@ fn rename_and_pointer_commands() {
     assert!(std::fs::read_to_string(dir.path().join("src/app.ts")).unwrap().contains("import { sum } from './math';"));
     assert!(std::fs::read_to_string(dir.path().join("src/app.ts")).unwrap().contains("t = sum(t, x);"));
     assert!(std::fs::read_to_string(dir.path().join("src/math.ts")).unwrap().starts_with("export function sum("));
+}
+
+#[test]
+fn locate_and_missing_learn_from_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").arg("-C").arg(d).args(id).args(args).output().unwrap().status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    for i in 0..8 {
+        std::fs::write(d.join("schema.ts"), format!("export const columns = {i};\n")).unwrap();
+        std::fs::write(d.join("migrate.ts"), format!("export function applySteps() {{ return {i}; }}\n")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "extend customer table"]);
+    }
+    std::fs::write(d.join("mailer.ts"), "export function sendWelcomeEmail() { return 1; }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "greeting"]);
+    let run = |args: &[&str]| {
+        let o = novast(d).args(args).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    assert!(run(&["locate", "welcome", "emails", "are", "sent", "twice"]).starts_with("mailer.ts  sendWelcomeEmail:1"));
+    // No code mentions customers; only past commit messages do.
+    let t = run(&["locate", "customer table needs a phone number"]);
+    assert!(t.contains("schema.ts") && t.contains("[similar past commits]") && !t.contains("mailer.ts"), "{t}");
+    std::fs::write(d.join("schema.ts"), "export const columns = 99;\n").unwrap();
+    assert!(run(&["missing"]).contains("migrate.ts  (with schema.ts in 8 past commits)"));
+    assert!(run(&["missing", "schema.ts", "migrate.ts"]).contains("nothing seems to be missing"));
+    let c = run(&["context", "schema.ts:1", "--task", "send the welcome email", "--json"]);
+    assert!(c.contains("sendWelcomeEmail"), "{c}");
 }

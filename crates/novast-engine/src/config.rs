@@ -22,6 +22,10 @@ pub struct Rank {
     pub iterations: usize,
     /// Weight of `obj.name` → free definition `name` links (vs. 1.0 for members).
     pub member_to_free: f64,
+    /// Share of restart mass placed by the words of the task, when one is given.
+    pub task_share: f64,
+    /// Share of restart mass on files changed by past commits with a similar subject.
+    pub memory_share: f64,
 }
 
 impl Default for Rank {
@@ -35,6 +39,8 @@ impl Default for Rank {
             max_defs: 12,
             iterations: 30,
             member_to_free: 1.0,
+            task_share: 0.05,
+            memory_share: 0.05,
         }
     }
 }
@@ -54,11 +60,22 @@ pub struct Pack {
     pub proximity: f64,
     /// Rows over which the proximity bonus decays by 1/e.
     pub proximity_rows: f64,
+    /// Extra value of the full body of definitions the task's words point at. Off by
+    /// default: in replay it raised edit-recall but cost more recall than it was worth.
+    pub task_bonus: f64,
 }
 
 impl Default for Pack {
     fn default() -> Self {
-        Pack { sig_value: 0.85, header_value: 0.5, candidates: 400, target_share: 0.6, proximity: 0.5, proximity_rows: 40.0 }
+        Pack {
+            sig_value: 0.85,
+            header_value: 0.5,
+            candidates: 400,
+            target_share: 0.6,
+            proximity: 0.5,
+            proximity_rows: 40.0,
+            task_bonus: 0.0,
+        }
     }
 }
 

@@ -49,6 +49,10 @@ pub struct Case {
     pub modified: Vec<(String, String)>,
     pub used: Vec<String>,
     pub position: usize,
+    /// The commit's subject line: the request, as its author summed it up.
+    pub subject: String,
+    /// Another commit's subject, as a control.
+    pub decoy: String,
     pub ws: Workspace,
 }
 
@@ -272,7 +276,24 @@ pub fn collect(root: &Path, opts: &Options, config: &Config) -> Result<Vec<Case>
         visits.dedup();
         visits.truncate(5);
         let ws = Workspace::from_parts(top.clone(), index, Arc::new(src), config.clone(), history.clone());
-        cases.push(Case { commit: commit.clone(), file, line, visits, target: target_qual, modified, used, position: pos + 1, ws });
+        cases.push(Case {
+            commit: commit.clone(),
+            file,
+            line,
+            visits,
+            target: target_qual,
+            modified,
+            used,
+            position: pos + 1,
+            subject: history.subjects[pos].clone(),
+            decoy: String::new(),
+            ws,
+        });
+    }
+    let subjects: Vec<String> = cases.iter().map(|c| c.subject.clone()).collect();
+    let n = subjects.len();
+    for (i, c) in cases.iter_mut().enumerate() {
+        c.decoy = subjects[(i + n / 2) % n].clone();
     }
     Ok(cases)
 }
@@ -306,9 +327,14 @@ fn score_case(case: &Case, shown: &Shown) -> (usize, usize, usize, usize) {
 }
 
 fn run_novast(case: &Case, budget: u32, learned: Option<bool>) -> Option<Shown> {
+    run_task(case, budget, learned, None)
+}
+
+fn run_task(case: &Case, budget: u32, learned: Option<bool>, task: Option<&str>) -> Option<Shown> {
     let mut req = Request::new(case.file.clone(), case.line, budget);
     req.history_from = case.position;
     req.learned_values = learned;
+    req.task = task.map(str::to_string);
     let t = std::time::Instant::now();
     let ctx = context::build(&case.ws, &req).ok()?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -397,6 +423,8 @@ pub fn evaluate(cases: &[Case], budgets: &[u32], methods: &[&str]) -> Vec<Score>
                 .filter_map(|c| {
                     let shown = match m {
                         "novast" => run_novast(c, b, None),
+                        "task" => run_task(c, b, None, Some(&c.subject)),
+                        "decoy" => run_task(c, b, None, Some(&c.decoy)),
                         "learned" => run_novast(c, b, Some(true)),
                         "ppr" => run_novast(c, b, Some(false)),
                         "window" => run_window(c, b),
@@ -1160,4 +1188,135 @@ pub fn mechanical(root: &Path, max_commits: usize, config: &Config) -> Result<Me
         }
     }
     Ok(rep)
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct MissingReport {
+    /// Commits replayed (2–12 files) and files hidden one at a time.
+    pub commits: usize,
+    pub hidden: usize,
+    /// Hidden file was the first / among the first three suggestions.
+    pub hit1: f64,
+    pub hit3: f64,
+    /// Same, always suggesting the most frequently changed files.
+    pub popular1: f64,
+    pub popular3: f64,
+    /// At each confidence threshold: (threshold, share of hidden files caught by a warning,
+    /// share of complete commits that would get a false warning).
+    pub thresholds: Vec<(f64, f64, f64)>,
+}
+
+/// Leave one file out of each past commit and ask what is missing, using only older history.
+/// `limit` commits are replayed.
+pub fn missing_files(root: &Path, limit: usize) -> MissingReport {
+    let top = git::toplevel(root).unwrap_or_else(|| root.to_path_buf());
+    let h = History::load(&top, HISTORY_COMMITS);
+    let picks: Vec<usize> =
+        (0..h.commits.len()).filter(|&i| (2..=12).contains(&h.commits[i].1.len()) && i + 50 < h.commits.len()).take(limit).collect();
+    const TH: [f64; 4] = [0.3, 0.4, 0.5, 0.6];
+    struct R {
+        n: usize,
+        h: [usize; 4],
+        caught: [usize; 4],
+        alarm: [bool; 4],
+    }
+    let rows: Vec<R> = picks
+        .par_iter()
+        .map(|&i| {
+            let files = &h.commits[i].1;
+            // Files that existed before this commit, i.e. appear in older history.
+            let mut count: HashMap<&str, usize> = HashMap::new();
+            for f in h.commits[i + 1..].iter().flat_map(|c| &c.1) {
+                *count.entry(f).or_default() += 1;
+            }
+            let mut popular: Vec<(&str, usize)> = count.iter().map(|(f, n)| (*f, *n)).collect();
+            popular.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let known = |f: &str| count.contains_key(f);
+            let mut r = R { n: 0, h: [0; 4], caught: [0; 4], alarm: [false; 4] };
+            for hide in files.iter().filter(|f| known(f)) {
+                let rest: Vec<String> = files.iter().filter(|f| *f != hide).cloned().collect();
+                let m = crate::task::missing(&h, &rest, i + 1, known);
+                let pop: Vec<&str> = popular.iter().map(|x| x.0).filter(|f| !rest.iter().any(|r| r == f)).take(3).collect();
+                let at = m.iter().position(|x| &x.file == hide);
+                r.n += 1;
+                r.h[0] += (at == Some(0)) as usize;
+                r.h[1] += at.map(|p| p < 3).unwrap_or(false) as usize;
+                r.h[2] += (pop.first() == Some(&hide.as_str())) as usize;
+                r.h[3] += pop.contains(&hide.as_str()) as usize;
+                for (k, t) in TH.iter().enumerate() {
+                    r.caught[k] += m.iter().take(3).any(|x| &x.file == hide && x.confidence >= *t) as usize;
+                }
+            }
+            let full = crate::task::missing(&h, files, i + 1, known);
+            for (k, t) in TH.iter().enumerate() {
+                r.alarm[k] = full.first().map(|x| x.confidence >= *t).unwrap_or(false);
+            }
+            r
+        })
+        .collect();
+    let hidden: usize = rows.iter().map(|r| r.n).sum();
+    let share = |k: usize| rows.iter().map(|r| r.h[k]).sum::<usize>() as f64 / hidden.max(1) as f64;
+    MissingReport {
+        commits: rows.len(),
+        hidden,
+        hit1: share(0),
+        hit3: share(1),
+        popular1: share(2),
+        popular3: share(3),
+        thresholds: TH
+            .iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let caught = rows.iter().map(|r| r.caught[k]).sum::<usize>() as f64 / hidden.max(1) as f64;
+                let alarms = rows.iter().filter(|r| r.alarm[k]).count() as f64 / rows.len().max(1) as f64;
+                (*t, caught, alarms)
+            })
+            .collect(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LocateScore {
+    pub method: String,
+    /// Share of commits where one of the first 1 / 3 / 10 files was really changed.
+    pub hit: [f64; 3],
+}
+
+/// Give `locate` nothing but each commit's subject, on the tree before the commit.
+pub fn locating(cases: &[Case]) -> Vec<LocateScore> {
+    let methods: [(&str, f64, f64, bool); 5] = [
+        ("words + memory", 1.0, 1.0, false),
+        ("words only", 0.0, 1.0, false),
+        ("memory only", 1.0, 0.0, false),
+        ("wrong task", 1.0, 1.0, true),
+        ("busiest files", 0.0, 0.0, false),
+    ];
+    methods
+        .iter()
+        .map(|&(name, mem, words, decoy)| {
+            let hits: Vec<[bool; 3]> = cases
+                .par_iter()
+                .map(|c| {
+                    let h = &c.ws.history;
+                    let truth: HashSet<&str> = h.commits[c.position - 1].1.iter().map(String::as_str).collect();
+                    let ranked: Vec<String> = if name == "busiest files" {
+                        let mut n: HashMap<&str, usize> = HashMap::new();
+                        for f in h.commits[c.position..].iter().flat_map(|x| &x.1).filter(|f| c.ws.index.by_path.contains_key(*f)) {
+                            *n.entry(f).or_default() += 1;
+                        }
+                        let mut v: Vec<(&str, usize)> = n.into_iter().collect();
+                        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                        v.into_iter().take(10).map(|x| x.0.to_string()).collect()
+                    } else {
+                        let task = if decoy { &c.decoy } else { &c.subject };
+                        crate::task::locate(&c.ws.index, h, task, c.position, mem, words).into_iter().take(10).map(|p| p.file).collect()
+                    };
+                    let at = ranked.iter().position(|f| truth.contains(f.as_str())).unwrap_or(usize::MAX);
+                    [at < 1, at < 3, at < 10]
+                })
+                .collect();
+            let n = hits.len().max(1) as f64;
+            LocateScore { method: name.to_string(), hit: [0, 1, 2].map(|k| hits.iter().filter(|h| h[k]).count() as f64 / n) }
+        })
+        .collect()
 }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/novast-engine", "crates/novast"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/sharkkyyy10/NovAST"

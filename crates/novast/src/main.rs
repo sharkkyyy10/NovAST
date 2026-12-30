@@ -50,6 +50,9 @@ enum Cmd {
         /// Use the smallest budget (up to --budget) whose expected coverage reaches this, e.g. 0.8
         #[arg(long)]
         coverage: Option<f64>,
+        /// What the edit is for, in plain words: steers which code is chosen
+        #[arg(short, long)]
+        task: Option<String>,
         /// List every included definition with its learned probabilities
         #[arg(long)]
         explain: bool,
@@ -124,6 +127,18 @@ enum Cmd {
         /// Also measure pull-based (pointer) context against pushed context
         #[arg(long)]
         pager: bool,
+        /// Also use each commit's subject as the task (with another commit's subject as control)
+        #[arg(long)]
+        task: bool,
+        /// Also test `locate`: find a commit's files from its subject alone
+        #[arg(long)]
+        locate: bool,
+        /// Evaluate only these methods (novast, task, decoy, learned, ppr, skeleton, window)
+        #[arg(long, value_delimiter = ',')]
+        methods: Vec<String>,
+        /// Also hide one file from each past commit and check `missing` finds it
+        #[arg(long)]
+        missing: bool,
         /// Also count commits that were pure renames and check `rename` reproduces them
         #[arg(long)]
         mechanical: bool,
@@ -140,11 +155,32 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Where to start: files that match a task in plain words (no cursor needed)
+    Locate {
+        #[arg(required = true, num_args = 1..)]
+        task: Vec<String>,
+        #[arg(short, long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Files that usually change together with your change, but are not in it
+    Missing {
+        /// Changed files (default: everything changed since the last commit)
+        files: Vec<String>,
+        #[arg(long, default_value_t = 0.6)]
+        min_confidence: f64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Pull-based context: small base + table of contents with expansion costs
     Pointer {
         target: String,
         #[arg(short, long, default_value_t = 1000)]
         budget: u32,
+        /// What the edit is for, in plain words
+        #[arg(short, long)]
+        task: Option<String>,
         /// Tokens for the table of contents
         #[arg(long, default_value_t = 300)]
         toc: u32,
@@ -259,13 +295,14 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
-        Cmd::Context { target, budget, map_ratio, line_numbers, json, coverage, explain, session } => {
+        Cmd::Context { target, budget, map_ratio, line_numbers, json, coverage, task, explain, session } => {
             let (file, line) = split_target(target)?;
             let ws = open(&cli, Some(&file))?;
             let mut req = Request::new(ws.rel(&file), line, *budget);
             req.map_ratio = *map_ratio;
             req.line_numbers = *line_numbers;
             req.coverage = *coverage;
+            req.task = task.clone();
             if let Some(p) = session {
                 let (seen, aliases) = load_session(p);
                 req.seen = seen;
@@ -363,9 +400,12 @@ fn run() -> Result<()> {
             let (file, line) = split_target(target)?;
             let ws = open(&cli, Some(&file))?;
             let llm = llm::Llm::from_env()?;
-            let c = context::build(&ws, &Request::new(ws.rel(&file), line, *budget))?;
+            let request = request.join(" ");
+            let mut req = Request::new(ws.rel(&file), line, *budget);
+            req.task = Some(request.clone());
+            let c = context::build(&ws, &req)?;
             eprintln!("[novast] context: {} tokens, {} definitions", c.tokens, c.included.len());
-            let outcome = llm::edit_loop(&llm, &ws, &c.text, &c.aliases, &request.join(" "), *retries, &mut |m| eprintln!("[novast] {m}"))?;
+            let outcome = llm::edit_loop(&llm, &ws, &c.text, &c.aliases, &request, *retries, &mut |m| eprintln!("[novast] {m}"))?;
             for ch in &outcome.changes {
                 print!("{}", ch.diff);
             }
@@ -379,7 +419,22 @@ fn run() -> Result<()> {
                 eprintln!("[novast] wrote {} file(s) after {} attempt(s)", outcome.changes.len(), outcome.attempts);
             }
         }
-        Cmd::Bench { commits, budgets, tune, write, model, sessions, compression, pager, mechanical, json } => {
+        Cmd::Bench {
+            commits,
+            budgets,
+            tune,
+            write,
+            model,
+            sessions,
+            compression,
+            pager,
+            task,
+            locate,
+            methods,
+            missing,
+            mechanical,
+            json,
+        } => {
             let root = root_for(&cli.root, None);
             let mut config = Config::load(&root)?;
             if let Some(c) = cli.compress {
@@ -401,7 +456,18 @@ fn run() -> Result<()> {
             } else {
                 None
             };
-            let scores = bench::evaluate(&cases, budgets, &["novast", "learned", "ppr", "skeleton", "window"]);
+            let scores = {
+                let mut run: Vec<&str> = methods.iter().map(String::as_str).collect();
+                if run.is_empty() {
+                    run = vec!["novast", "learned", "ppr", "skeleton", "window"];
+                    if *task {
+                        run.splice(1..1, ["task", "decoy"]);
+                    }
+                }
+                bench::evaluate(&cases, budgets, &run)
+            };
+            let loc = if *locate { bench::locating(&cases) } else { Vec::new() };
+            let miss = missing.then(|| bench::missing_files(&root, 400));
             let rep = bench::Report {
                 repo: root.display().to_string(),
                 cases: cases.len(),
@@ -426,7 +492,7 @@ fn run() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &serde_json::json!({"report": rep, "tune": tuned, "sessions": sess, "compression": comp, "pager": pg, "mechanical": mech})
+                        &serde_json::json!({"report": rep, "tune": tuned, "sessions": sess, "compression": comp, "pager": pg, "mechanical": mech, "missing": miss, "locate": loc})
                     )?
                 );
             } else {
@@ -436,6 +502,12 @@ fn run() -> Result<()> {
                 }
                 for p in &pg {
                     print!("{}", report::pager_text(p));
+                }
+                if !loc.is_empty() {
+                    print!("{}", report::locate_bench_text(&loc, cases.len()));
+                }
+                if let Some(m) = &miss {
+                    print!("{}", report::missing_bench_text(m));
                 }
                 if let Some(m) = &mech {
                     print!("{}", report::mechanical_text(m));
@@ -482,10 +554,41 @@ fn run() -> Result<()> {
                 None => print!("{text}"),
             }
         }
-        Cmd::Pointer { target, budget, toc } => {
+        Cmd::Locate { task, limit, json } => {
+            let ws = open(&cli, None)?;
+            let mut places = novast_engine::task::locate(&ws.index, &ws.history, &task.join(" "), 0, 1.0, 1.0);
+            places.truncate(*limit);
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&places)?);
+            } else {
+                print!("{}", report::locate_text(&places));
+            }
+        }
+        Cmd::Missing { files, min_confidence, json } => {
+            let root = root_for(&cli.root, None);
+            let top = novast_engine::git::toplevel(&root).context("`missing` needs a git repository")?;
+            let touched = if files.is_empty() {
+                novast_engine::git::changed_files(&top)?
+            } else {
+                let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                files.iter().map(|f| index::rel_path(&canon(&top), &canon(Path::new(f)))).collect()
+            };
+            let h = novast_engine::git::History::load(&top, novast_engine::workspace::HISTORY_COMMITS);
+            let mut m = novast_engine::task::missing(&h, &touched, 0, |f| top.join(f).exists());
+            m.retain(|x| x.confidence >= *min_confidence);
+            m.truncate(10);
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&m)?);
+            } else {
+                print!("{}", report::missing_text(&m, touched.len()));
+            }
+        }
+        Cmd::Pointer { target, budget, toc, task } => {
             let (file, line) = split_target(target)?;
             let ws = open(&cli, Some(&file))?;
-            let p = context::pointer(&ws, &Request::new(ws.rel(&file), line, *budget), *toc)?;
+            let mut req = Request::new(ws.rel(&file), line, *budget);
+            req.task = task.clone();
+            let p = context::pointer(&ws, &req, *toc)?;
             print!("{}", p.text);
             let all: u32 = p.toc.iter().map(|e| e.tokens).sum();
             eprintln!("[novast] {} tokens sent; {} more definitions offered ({} tokens if all were pushed)", p.tokens, p.toc.len(), all);
@@ -505,6 +608,14 @@ fn run() -> Result<()> {
             let plan = novast_engine::codemod::rename(&ws, old, new, f.as_deref()).map_err(anyhow::Error::msg)?;
             for c in &plan.changes {
                 print!("{}", c.diff);
+            }
+            if !plan.left_alone.is_empty() {
+                let shown: Vec<&str> = plan.left_alone.iter().take(10).map(String::as_str).collect();
+                eprintln!(
+                    "[novast] {} same-spelled names mean something else and were left alone: {}",
+                    plan.left_alone.len(),
+                    shown.join(", ")
+                );
             }
             if *dry_run {
                 eprintln!("[novast] dry run: {} occurrences in {} file(s), 0 model tokens", plan.occurrences, plan.changes.len());

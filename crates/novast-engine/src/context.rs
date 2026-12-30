@@ -50,6 +50,8 @@ pub struct Request {
     pub seen: HashMap<(String, String), u64>,
     /// Aliases already established in this session (reused for the same names).
     pub aliases: Vec<(String, String)>,
+    /// What the edit is for, in plain words. Steers ranking; never appears in the output.
+    pub task: Option<String>,
 }
 
 impl Request {
@@ -65,6 +67,7 @@ impl Request {
             coverage: None,
             seen: HashMap::new(),
             aliases: Vec::new(),
+            task: None,
         }
     }
 }
@@ -514,7 +517,12 @@ pub struct Prepared {
     /// Candidates (target and its ancestors excluded), rank score normalized to max 1.
     pub scored: Vec<(SymId, f64)>,
     pub features: Vec<Features>,
+    /// Definitions the task's words point at, in `(0, 1]`.
+    pub task: HashMap<SymId, f64>,
 }
+
+/// Definitions taken from the task's words.
+const TASK_HITS: usize = 60;
 
 pub fn prepare(ws: &Workspace, req: &Request) -> Result<Prepared> {
     let ix = &ws.index;
@@ -526,7 +534,10 @@ pub fn prepare(ws: &Workspace, req: &Request) -> Result<Prepared> {
     let row = req.line.saturating_sub(1).min(text.rows().saturating_sub(1));
     let target = file.symbol_at(row).map(|i| (fid, i as u32));
     let cochange = ws.history.cochange(&file.path, req.history_from);
-    let seeds = Seeds { target, loose_refs: file.file_refs.clone(), file: fid, cochange: cochange.clone() };
+    let words = req.task.as_deref().map(|t| crate::task::by_words(ix, t, TASK_HITS)).unwrap_or_default();
+    let memory = req.task.as_deref().map(|t| crate::task::by_memory(&ws.history, t, req.history_from)).unwrap_or_default();
+    let task: HashMap<SymId, f64> = words.iter().copied().collect();
+    let seeds = Seeds { target, loose_refs: file.file_refs.clone(), file: fid, cochange: cochange.clone(), task: words, memory };
     let ranked = rank::personalized(ix, &seeds, &ws.config.rank);
 
     let mut excluded: HashSet<SymId> = HashSet::new();
@@ -592,7 +603,7 @@ pub fn prepare(ws: &Workspace, req: &Request) -> Result<Prepared> {
             ]
         })
         .collect();
-    Ok(Prepared { fid, row, target, scored, features })
+    Ok(Prepared { fid, row, target, scored, features, task })
 }
 
 fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Result<Option<Context>> {
@@ -712,6 +723,9 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
                 let d = if row < s.start_row { s.start_row - row } else { row.saturating_sub(s.end_row) } as f64;
                 bonus.insert(id, pk.proximity * (-d / pk.proximity_rows.max(1.0)).exp());
             }
+            if let Some(t) = prep.task.get(&id) {
+                *bonus.entry(id).or_default() += pk.task_bonus * t;
+            }
         }
     }
     let vals =
@@ -769,7 +783,7 @@ fn build_inner(ws: &Workspace, req: &Request, shrink: f64, strict: bool) -> Resu
         local.push_str(&note);
         let mut aliases = Vec::new();
         if level == crate::config::Compress::Max {
-            let enc = crate::alias::encode(&local, &ws.tok, &req.aliases);
+            let enc = crate::alias::encode(&local, &ws.tok, &req.aliases, req.task.as_deref().unwrap_or(""));
             local = enc.text;
             aliases = enc.aliases;
         }

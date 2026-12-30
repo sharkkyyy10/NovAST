@@ -115,6 +115,10 @@ pub struct FileChange {
     pub created: bool,
     #[serde(skip)]
     pub after: String,
+    /// Content the change was computed from (`None` for a new file). `write` refuses if
+    /// the file no longer matches.
+    #[serde(skip)]
+    pub before: Option<String>,
     pub diff: String,
 }
 
@@ -139,7 +143,51 @@ fn safe_rel(p: &str) -> Result<String, String> {
     if path.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir)) {
         return Err(format!("`{p}`: path escapes the workspace root"));
     }
-    Ok(path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+    let parts: Vec<String> =
+        path.components().filter(|c| matches!(c, Component::Normal(_))).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if parts.is_empty() || p.contains('\0') {
+        return Err(format!("`{p}`: not a file path"));
+    }
+    // Writing into git's own directory can plant hooks or config that run commands.
+    // Trailing dots/spaces and `git~1` are aliases of `.git` on some file systems.
+    if parts.iter().any(|c| {
+        let c = c.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        c == ".git" || c == "git~1" || c.starts_with(".git:")
+    }) {
+        return Err(format!("`{p}`: git metadata is off limits"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Reject paths that leave the workspace through a symlink, or whose file is a symlink
+/// (replacing it would silently turn the link into a regular file).
+fn check_links(root: &Path, rel: &str) -> Result<(), String> {
+    let real_root = root.canonicalize().map_err(|e| format!("cannot resolve the workspace root: {e}"))?;
+    let abs = root.join(rel);
+    if std::fs::symlink_metadata(&abs).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return Err(format!("`{rel}` is a symbolic link; edit the file it points to"));
+    }
+    let mut dir = abs.parent();
+    while let Some(d) = dir {
+        if std::fs::symlink_metadata(d).is_ok() {
+            let real = d.canonicalize().map_err(|e| format!("`{rel}`: {e}"))?;
+            if !real.starts_with(&real_root) {
+                return Err(format!("`{rel}`: path escapes the workspace root through a symbolic link"));
+            }
+            if real.strip_prefix(&real_root).map(|r| r.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))).unwrap_or(false) {
+                return Err(format!("`{rel}`: git metadata is off limits"));
+            }
+            return Ok(());
+        }
+        dir = d.parent();
+    }
+    Err(format!("`{rel}`: no parent directory"))
+}
+
+/// Every line ends in CRLF (such files are edited as LF and converted back).
+fn is_crlf(text: &str) -> bool {
+    let n = text.matches('\n').count();
+    n > 0 && text.matches("\r\n").count() == n
 }
 
 fn line_start(text: &str, byte: usize) -> usize {
@@ -172,6 +220,9 @@ fn looks_like_comment(line: &str) -> bool {
 struct Work {
     text: String,
     exists: bool,
+    /// Text exactly as on disk (before CRLF normalization).
+    raw: Option<String>,
+    crlf: bool,
     index: Option<FileIndex>,
     /// (start, end, replacement) against the original text
     splices: Vec<(usize, usize, String)>,
@@ -218,14 +269,33 @@ pub fn plan(ws: &Workspace, edits: &[Edit]) -> Result<Vec<FileChange>, WeaveErro
                 }
             }
         };
-        let work = files.entry(path.clone()).or_insert_with(|| {
-            let abs = ws.root.join(&path);
-            let text = std::fs::read_to_string(&abs).ok();
-            let exists = text.is_some();
-            let text = text.unwrap_or_default();
+        if !files.contains_key(&path) {
+            if let Err(err) = check_links(&ws.root, &path) {
+                problems.push(format!("{label}: {err}"));
+                continue;
+            }
+            let raw = match std::fs::read(ws.root.join(&path)) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(t) => Some(t),
+                    Err(_) => {
+                        problems.push(format!("{label}: `{path}` exists but is not UTF-8 text; refusing to touch it"));
+                        continue;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    problems.push(format!("{label}: cannot read `{path}`: {e}"));
+                    continue;
+                }
+            };
+            let exists = raw.is_some();
+            let crlf = raw.as_deref().map(is_crlf).unwrap_or(false);
+            let text = raw.clone().unwrap_or_default();
+            let text = if crlf { text.replace("\r\n", "\n") } else { text };
             let index = if exists { index_one(&path, &text) } else { None };
-            Work { text, exists, index, splices: Vec::new() }
-        });
+            files.insert(path.clone(), Work { text, exists, raw, crlf, index, splices: Vec::new() });
+        }
+        let work = files.get_mut(&path).expect("inserted above");
 
         if let Edit::CreateFile { code, .. } = e {
             if work.exists || !work.splices.is_empty() {
@@ -320,7 +390,7 @@ pub fn plan(ws: &Workspace, edits: &[Edit]) -> Result<Vec<FileChange>, WeaveErro
         }
         let mut after = w.text.clone();
         for (s, e, rep) in w.splices.iter().rev() {
-            after.replace_range(*s..*e, rep);
+            after.replace_range(*s..*e, &if w.crlf { rep.replace("\r\n", "\n") } else { rep.clone() });
         }
         if let Some(lang) = Lang::from_path(Path::new(&path)) {
             let before_errors = if w.exists { lang.parse(&w.text).map(|t| error_count(t.root_node())).unwrap_or(0) } else { 0 };
@@ -343,7 +413,8 @@ pub fn plan(ws: &Workspace, edits: &[Edit]) -> Result<Vec<FileChange>, WeaveErro
             .context_radius(3)
             .header(&format!("a/{path}"), &format!("b/{path}"))
             .to_string();
-        changes.push(FileChange { path, created: !w.exists, after, diff });
+        let after = if w.crlf { after.replace('\n', "\r\n") } else { after };
+        changes.push(FileChange { path, created: !w.exists, after, before: w.raw, diff });
     }
     if problems.is_empty() {
         Ok(changes)
@@ -450,24 +521,79 @@ fn find<'a>(
     }
 }
 
-/// Write planned changes atomically (temp file + rename), keeping permissions.
+/// Write planned changes as one transaction. Everything is checked and staged next to its
+/// destination first; if any step then fails, files already replaced are restored.
 pub fn write(ws: &Workspace, changes: &[FileChange]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let refuse = |m: String| Error::other(m);
     for c in changes {
-        let abs = ws.root.join(&c.path);
-        if let Some(dir) = abs.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = abs.with_file_name(format!(".{}.novast-tmp", abs.file_name().unwrap_or_default().to_string_lossy()));
-        std::fs::write(&tmp, &c.after)?;
-        if let Ok(meta) = std::fs::metadata(&abs) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        if let Err(e) = std::fs::rename(&tmp, &abs) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        let rel = safe_rel(&c.path).map_err(refuse)?;
+        check_links(&ws.root, &rel).map_err(refuse)?;
+        let now = match std::fs::read(ws.root.join(&rel)) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::new(e.kind(), format!("{}: {e}", c.path))),
+        };
+        if now.as_deref() != c.before.as_deref().map(str::as_bytes) {
+            return Err(refuse(format!("{} changed on disk since the edit was planned; nothing written", c.path)));
         }
     }
-    Ok(())
+    let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut done: Vec<usize> = Vec::new();
+    let mut new_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        for (i, c) in changes.iter().enumerate() {
+            let abs = ws.root.join(&c.path);
+            let dir = abs.parent().ok_or_else(|| refuse(format!("{}: no parent directory", c.path)))?;
+            let mut d = Some(dir);
+            let mut missing = Vec::new();
+            while let Some(x) = d.filter(|x| !x.exists()) {
+                missing.push(x.to_path_buf());
+                d = x.parent();
+            }
+            new_dirs.extend(missing.into_iter().rev());
+            std::fs::create_dir_all(dir)?;
+            let name = abs.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let tmp = dir.join(format!(".{name}.{}-{i}.novast-tmp", std::process::id()));
+            // create_new: never follow or reuse something already at the temporary path.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| Error::new(e.kind(), format!("{}: {e}", c.path)))?;
+            staged.push((tmp.clone(), abs.clone()));
+            f.write_all(c.after.as_bytes())?;
+            f.sync_all()?;
+            if let Ok(meta) = std::fs::metadata(&abs) {
+                std::fs::set_permissions(&tmp, meta.permissions())?;
+            }
+        }
+        for (i, (tmp, abs)) in staged.iter().enumerate() {
+            std::fs::rename(tmp, abs).map_err(|e| Error::new(e.kind(), format!("{}: {e}", changes[i].path)))?;
+            done.push(i);
+        }
+        Ok(())
+    })();
+    let Err(e) = result else { return Ok(()) };
+    let mut stuck = Vec::new();
+    for &i in done.iter().rev() {
+        let abs = &staged[i].1;
+        let undone = match &changes[i].before {
+            Some(b) => std::fs::write(abs, b),
+            None => std::fs::remove_file(abs),
+        };
+        if undone.is_err() {
+            stuck.push(changes[i].path.clone());
+        }
+    }
+    for (tmp, _) in &staged {
+        let _ = std::fs::remove_file(tmp);
+    }
+    for d in new_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(d); // only succeeds when empty
+    }
+    let tail = if stuck.is_empty() { "nothing was changed".to_string() } else { format!("could not restore: {}", stuck.join(", ")) };
+    Err(Error::new(e.kind(), format!("{e}; {tail}")))
 }
 
 /// Instructions for a model producing edits in this format.

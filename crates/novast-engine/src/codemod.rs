@@ -1,45 +1,173 @@
 //! Zero-token edits: changes that are pure mechanics and need no model at all.
 //!
-//! `rename` rewrites every identifier node spelled `old` (never text inside strings or
-//! comments) in the files that define or reference it, re-parses each file, and refuses
-//! the batch if any file gains a syntax error. `detect_rename` recognizes a past change
+//! `rename` rewrites the uses of a definition (never text inside strings or comments) in
+//! the files that define or reference it. Same-spelled object keys and members of other
+//! things are left alone and listed; shadowing locals, collisions with the new name, and
+//! new syntax errors refuse the whole batch. `detect_rename` recognizes a past change
 //! that was exactly such a rename, so history can say how much work needed 0 tokens.
 
-use crate::lang::Lang;
+use crate::lang::{Lang, SymKind};
 use crate::parse::error_count;
 use crate::weave::FileChange;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use tree_sitter::Node;
 
 pub fn is_identifier(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(f) if f.is_alphabetic() || f == '_') && c.all(|x| x.is_alphanumeric() || x == '_')
 }
 
-/// Byte ranges of identifier leaves spelled `name`.
-fn occurrences(lang: Lang, code: &str, name: &str) -> Option<Vec<(usize, usize)>> {
+#[derive(Debug, Default)]
+struct Scan {
+    /// (start, end, replacement needs `old: ` prefix) for every use that means the definition.
+    uses: Vec<(usize, usize, bool)>,
+    /// Rows of same-spelled names that mean something else (object keys, other members).
+    skipped: Vec<u32>,
+    /// Row of a local variable or parameter with the same name: a rename would mix them up.
+    shadow: Option<u32>,
+    /// Row where the new name is already used in this file.
+    taken: Option<u32>,
+}
+
+fn is_name_leaf(n: Node) -> bool {
+    let k = n.kind();
+    n.child_count() == 0
+        && (k.ends_with("identifier")
+            || k == "shorthand_property_identifier_pattern"
+            || k == "constant"
+            || k == "name"
+            || k == "field_name")
+}
+
+/// The object of `obj.name`, when `n` is the `name` part.
+fn member_object<'t>(n: Node<'t>) -> Option<Node<'t>> {
+    let p = n.parent()?;
+    ["object", "operand", "expression", "receiver", "argument", "value"]
+        .iter()
+        .find_map(|f| p.child_by_field_name(f).filter(|o| o.id() != n.id() && o.end_byte() <= n.start_byte()))
+}
+
+/// Is `n` a variable or parameter introduced inside a function?
+fn is_local_binding(n: Node) -> bool {
+    let Some(p) = n.parent() else { return false };
+    let k = p.kind();
+    if k.contains("parameter") || k == "closure_parameters" || k == "lambda_parameters" {
+        // `f(x: T)`: only the pattern/name side binds; default values and types do not.
+        return !["type", "value", "return_type"].iter().any(|f| p.child_by_field_name(f).map(|c| c.id() == n.id()).unwrap_or(false));
+    }
+    let is_field = |f: &str| p.child_by_field_name(f).map(|c| c.id() == n.id()).unwrap_or(false);
+    let binds = match k {
+        "variable_declarator" => is_field("name") || is_field("declarator"),
+        "init_declarator" => is_field("declarator"),
+        "let_declaration" | "for_expression" => is_field("pattern"),
+        "assignment" | "for_statement" | "for_in_statement" => is_field("left"),
+        "array_pattern" | "object_pattern" | "tuple_pattern" | "pattern_list" | "catch_clause" => true,
+        "expression_list" => p.parent().map(|g| matches!(g.kind(), "short_var_declaration" | "range_clause")).unwrap_or(false),
+        "initialized_identifier" | "initialized_variable_definition" => is_field("name"),
+        _ => false,
+    };
+    if !binds {
+        return false;
+    }
+    let mut cur = p.parent();
+    while let Some(a) = cur {
+        let k = a.kind();
+        if k.contains("function") || k.contains("method") || k.contains("closure") || k.contains("lambda") {
+            return true;
+        }
+        cur = a.parent();
+    }
+    false
+}
+
+/// Classify every leaf spelled `old`. `member` says the definition lives in a class/impl.
+fn scan(lang: Lang, code: &str, old: &str, new: &str, member: bool) -> Option<Scan> {
     let tree = lang.parse(code)?;
-    let mut out = Vec::new();
+    let fi = crate::parse::index_source("x", lang, code)?;
+    let lines: Vec<&str> = code.lines().collect();
+    let imported = |name: &str| {
+        fi.imports.iter().any(|i| {
+            (i.start_row..=i.end_row)
+                .filter_map(|r| lines.get(r as usize))
+                .any(|l| l.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name))
+        })
+    };
+    // In these languages a class member is always reached through an object.
+    let members_need_object = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Python);
+    let mut out = Scan::default();
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
-        if n.child_count() == 0 {
-            let k = n.kind();
-            let ident_like = k.ends_with("identifier") || k == "constant" || k == "name" || k == "field_name";
-            if ident_like && &code[n.byte_range()] == name {
-                out.push((n.start_byte(), n.end_byte()));
+        // Interpolations inside template strings are code; plain string content has no name leaves.
+        if n.kind().contains("comment") {
+            continue;
+        }
+        if !is_name_leaf(n) {
+            let mut c = n.walk();
+            stack.extend(n.children(&mut c));
+            continue;
+        }
+        let text = &code[n.byte_range()];
+        let row = n.start_position().row as u32;
+        let object = member_object(n);
+        if text == new && object.is_none() && out.taken.map(|t| row < t).unwrap_or(true) {
+            out.taken = Some(row);
+        }
+        if text != old {
+            continue;
+        }
+        let parent = n.parent();
+        let pk = parent.map(|p| p.kind()).unwrap_or("");
+        let is_name_field = parent.and_then(|p| p.child_by_field_name("name")).map(|x| x.id() == n.id()).unwrap_or(false);
+        let shorthand = n.kind().starts_with("shorthand_property_identifier");
+        // A key such as `{ old: 1 }` or `f(old=1)` names a slot of something else.
+        let is_key = (pk == "pair" || pk == "pair_pattern" || pk == "property_signature")
+            && parent
+                .and_then(|p| p.child_by_field_name("key").or_else(|| p.child_by_field_name("name")))
+                .map(|x| x.id() == n.id())
+                .unwrap_or(false)
+            || (pk == "keyword_argument" && is_name_field);
+        if member {
+            let is_def = is_name_field && parent.map(|p| lang.classify(p, code).is_some()).unwrap_or(false);
+            if object.is_some() || is_def || (!members_need_object && !is_key) {
+                if !members_need_object && object.is_none() && is_local_binding(n) {
+                    out.shadow = Some(row);
+                }
+                out.uses.push((n.start_byte(), n.end_byte(), false));
+            } else {
+                out.skipped.push(row);
             }
             continue;
         }
-        if n.kind().contains("comment") || n.kind().contains("string") {
+        if shorthand {
+            if n.kind().ends_with("_pattern") {
+                out.shadow = Some(row); // `const { old } = x` declares a new variable
+            } else {
+                out.uses.push((n.start_byte(), n.end_byte(), true));
+            }
             continue;
         }
-        let mut c = n.walk();
-        for ch in n.children(&mut c) {
-            stack.push(ch);
+        if let Some(o) = object {
+            // `mod.old` is ours only when `mod` was imported; `obj.old` is some other member.
+            if o.child_count() == 0 && imported(&code[o.byte_range()]) {
+                out.uses.push((n.start_byte(), n.end_byte(), false));
+            } else {
+                out.skipped.push(row);
+            }
+            continue;
         }
+        if is_key || (n.kind() == "property_identifier") {
+            out.skipped.push(row);
+            continue;
+        }
+        if is_local_binding(n) {
+            out.shadow = Some(row);
+        }
+        out.uses.push((n.start_byte(), n.end_byte(), false));
     }
-    out.sort_unstable();
+    out.uses.sort_unstable();
+    out.skipped.sort_unstable();
     Some(out)
 }
 
@@ -49,6 +177,8 @@ pub struct RenamePlan {
     pub occurrences: usize,
     /// Definitions spelled `old` that were renamed (file::qual).
     pub definitions: Vec<String>,
+    /// Same-spelled names left alone (object keys, members of other things): `path:line`.
+    pub left_alone: Vec<String>,
 }
 
 /// Plan renaming `old` to `new` across the workspace. `only` limits the definitions to
@@ -98,19 +228,35 @@ pub fn rename(ws: &Workspace, old: &str, new: &str, only: Option<&str>) -> Resul
             files.insert(f.path.clone());
         }
     }
+    let member = ix.sym(defs[0]).parent.is_some() && ix.sym((defs[0].0, ix.sym(defs[0]).parent.unwrap_or(0))).kind == SymKind::Container;
     let mut changes = Vec::new();
+    let mut left_alone = Vec::new();
     let mut count = 0;
     for path in files {
         let lang = Lang::from_path(Path::new(&path)).ok_or_else(|| format!("{path}: unsupported language"))?;
         let before = ws.source.read(&path).ok_or_else(|| format!("cannot read {path}"))?;
-        let occ = occurrences(lang, &before, old).ok_or_else(|| format!("cannot parse {path}"))?;
-        if occ.is_empty() {
+        let found = scan(lang, &before, old, new, member).ok_or_else(|| format!("cannot parse {path}"))?;
+        left_alone.extend(found.skipped.iter().map(|r| format!("{path}:{}", r + 1)));
+        if found.uses.is_empty() {
             continue;
+        }
+        if let Some(r) = found.shadow {
+            return Err(format!(
+                "{path}:{}: a local variable or parameter is also called `{old}`; rename it first (nothing changed)",
+                r + 1
+            ));
+        }
+        if let Some(r) = found.taken {
+            return Err(format!("{path}:{}: `{new}` is already used there and would collide (nothing changed)", r + 1));
         }
         let mut after = String::with_capacity(before.len());
         let mut last = 0;
-        for (s, e) in &occ {
+        for (s, e, shorthand) in &found.uses {
             after.push_str(&before[last..*s]);
+            if *shorthand {
+                after.push_str(old); // `{ old }` → `{ old: new }` keeps the object's key
+                after.push_str(": ");
+            }
             after.push_str(new);
             last = *e;
         }
@@ -120,16 +266,16 @@ pub fn rename(ws: &Workspace, old: &str, new: &str, only: Option<&str>) -> Resul
         if ea > eb {
             return Err(format!("{path}: renaming would introduce syntax errors; nothing changed"));
         }
-        count += occ.len();
+        count += found.uses.len();
         let diff = similar::TextDiff::from_lines(before.as_ref(), after.as_str())
             .unified_diff()
             .context_radius(1)
             .header(&format!("a/{path}"), &format!("b/{path}"))
             .to_string();
-        changes.push(FileChange { path, created: false, after, diff });
+        changes.push(FileChange { path, created: false, after, before: Some(before.to_string()), diff });
     }
     let definitions = defs.iter().map(|id| format!("{}::{}", ix.file(*id).path, ix.sym(*id).qual)).collect();
-    Ok(RenamePlan { changes, occurrences: count, definitions })
+    Ok(RenamePlan { changes, occurrences: count, definitions, left_alone })
 }
 
 /// Split into identifier and non-identifier tokens (whitespace dropped). UTF-8 safe.

@@ -176,3 +176,55 @@ pub fn mechanical_text(m: &novast_engine::bench::MechanicalReport) -> String {
     }
     out
 }
+
+pub fn missing_text(m: &[novast_engine::task::Missing], touched: usize) -> String {
+    if m.is_empty() {
+        return format!("nothing seems to be missing from this change ({touched} files)\n");
+    }
+    let mut out = String::from("usually changed together with this, but not in it:\n");
+    for x in m {
+        out.push_str(&format!("  {:>3.0}%  {}  (with {} in {} past commits)\n", x.confidence * 100.0, x.file, x.because, x.together));
+    }
+    out
+}
+
+pub fn missing_bench_text(m: &novast_engine::bench::MissingReport) -> String {
+    let mut out = format!("\nForgotten files: {} commits, {} files hidden one at a time (older history only)\n", m.commits, m.hidden);
+    out.push_str(&format!("  found first     {:>5.1}%   (always guessing the busiest file: {:.1}%)\n", m.hit1 * 100.0, m.popular1 * 100.0));
+    out.push_str(&format!(
+        "  found in top 3  {:>5.1}%   (always guessing the busiest three: {:.1}%)\n",
+        m.hit3 * 100.0,
+        m.popular3 * 100.0
+    ));
+    for (t, c, f) in &m.thresholds {
+        out.push_str(&format!(
+            "  warn at ≥{:.0}%: catches {:>5.1}% of hidden files; warns on {:>5.1}% of complete commits\n",
+            t * 100.0,
+            c * 100.0,
+            f * 100.0
+        ));
+    }
+    out
+}
+
+pub fn locate_text(places: &[novast_engine::task::Place]) -> String {
+    if places.is_empty() {
+        return "no file matches these words\n".into();
+    }
+    let mut out = String::new();
+    for p in places {
+        let syms: Vec<String> = p.symbols.iter().map(|(s, l)| format!("{s}:{l}")).collect();
+        let why = if p.from_history > 0.5 { "  [similar past commits]" } else { "" };
+        out.push_str(&format!("{}  {}{why}\n", p.file, syms.join(" ")));
+    }
+    out
+}
+
+pub fn locate_bench_text(rows: &[novast_engine::bench::LocateScore], n: usize) -> String {
+    let mut out = format!("\nLocate: find a file the commit changed, from its subject line alone ({n} commits)\n");
+    out.push_str("method          first   top 3  top 10\n");
+    for r in rows {
+        out.push_str(&format!("{:<14}  {:>4.0}%   {:>4.0}%   {:>4.0}%\n", r.method, r.hit[0] * 100.0, r.hit[1] * 100.0, r.hit[2] * 100.0));
+    }
+    out
+}

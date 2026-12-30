@@ -11,6 +11,25 @@ pub struct Seeds {
     pub loose_refs: Vec<String>,
     pub file: u32,
     pub cochange: HashMap<String, f64>,
+    /// Definitions the task's words point at.
+    pub task: Vec<(SymId, f64)>,
+    /// Files changed by similar past commits.
+    pub memory: HashMap<String, f64>,
+}
+
+/// Spread `share` over files in proportion to their score, evenly inside each file.
+fn spread_files(ix: &Index, m: &mut HashMap<SymId, f64>, files: &HashMap<String, f64>, share: f64) {
+    let known: Vec<(u32, f64)> = files.iter().filter_map(|(p, s)| ix.by_path.get(p).map(|&f| (f, *s))).collect();
+    let total: f64 = known.iter().map(|x| x.1).sum();
+    if total <= 0.0 {
+        return;
+    }
+    for (f, score) in known {
+        let n = ix.files[f as usize].symbols.len();
+        for i in 0..n {
+            *m.entry((f, i as u32)).or_default() += share * score / total / n as f64;
+        }
+    }
 }
 
 const MAX_NODES: usize = 10_000;
@@ -111,6 +130,14 @@ pub fn personalized(ix: &Index, seeds: &Seeds, w: &Rank) -> HashMap<SymId, f64> 
         }
     }
     let _ = core;
+    // The task adds mass on top; normalization below turns it into a share.
+    let words: f64 = seeds.task.iter().map(|x| x.1).sum();
+    if words > 0.0 {
+        for &(id, s) in &seeds.task {
+            add(&mut restart, id, w.task_share * s / words);
+        }
+    }
+    spread_files(ix, &mut restart, &seeds.memory, w.memory_share);
     let norm: f64 = restart.values().sum();
     if norm <= 0.0 {
         return HashMap::new();

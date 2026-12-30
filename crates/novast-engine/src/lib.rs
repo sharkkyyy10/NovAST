@@ -17,6 +17,7 @@ pub mod lang;
 pub mod model;
 pub mod parse;
 pub mod rank;
+pub mod task;
 pub mod tokens;
 pub mod weave;
 pub mod workspace;

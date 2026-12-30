@@ -178,6 +178,46 @@ What this shows, and what it does not:
 
 `novast bench --mechanical` checks how much of real history such a tool covers. Across the four repositories, 8 of 768 commits (1.0%) changed nothing but identifiers. **None** of them was a rename of a definition. They were value choices: `False→True`, `png→svg`, one config key swapped for another. Those need a decision, not mechanics. So the rename tool reproduced 0 of them, and the honest conclusion is that zero-token codemods do not remove a measurable share of the token bill in these histories. The tool stays because it is useful and safe, not because it saves much.
 
+### Start from the task, not the cursor: measured
+
+Everything above needs a cursor. An agent starts with a sentence. `novast locate` answers "where do I begin?" without calling a model, from two signals:
+
+- **Words:** the task's words against the subwords of names, paths and references (`HeyGenVoiceNode` contains hey, gen, voice, node).
+- **Memory:** past commits with a similar subject line, and the files *they* changed. History works as an index from intent to code, and finds files whose code never mentions the words you used.
+
+```
+$ novast locate "add a price badge to the HeyGen voice node"
+comfy_api_nodes/nodes_heygen.py  HeyGenVoiceCloneNode.define_schema:1098 HeyGenVoiceTextToSpeechNode.define_schema:1228 …
+```
+
+`novast bench --locate` gives it nothing but each past commit's subject line, on the tree as it was before that commit and with only older history. The numbers are how often the first file / one of the first three / one of the first ten was really changed (80 commits per repository):
+
+| Repository | words + memory | words only | another commit's subject | busiest files |
+| :--- | :--- | :--- | :--- | :--- |
+| ComfyUI (tuning) | **55 / 79 / 90%** | 50 / 62 / 75% | 4 / 5 / 12% | 4 / 9 / 29% |
+| Rust / JS monorepo (tuning) | **69 / 82 / 91%** | 62 / 75 / 90% | 28 / 45 / 60% | 30 / 59 / 81% |
+| text-generation-webui (held out) | **50 / 76 / 92%** | 41 / 64 / 81% | 9 / 21 / 44% | 24 / 38 / 64% |
+| JS / TS CLI (held out) | **52 / 70 / 84%** | 51 / 59 / 79% | 8 / 20 / 42% | 20 / 49 / 75% |
+
+Settings were chosen on the first two repositories only. The "another commit's subject" column is the control: the same machinery with the wrong task.
+
+The same signals steer ranking when you pass `--task` to `context` or `pointer`; `novast edit` always passes your request. At 4,000 tokens, recall moved from 55.0% to 55.3%, 54.0% to 60.1%, 76.2% to 80.1% and 62.2% to 64.5% (same order as the table). The wrong-task control stayed within about half a point of having no task.
+
+Limits: a commit subject is written *after* the work, by someone who knows the answer, so a vague request will do worse. Showing strong word matches in full was also tried; it raised edit-recall but cost more recall than it gained, so it is off by default (`task_bonus`).
+
+### What did you forget?
+
+`novast missing` looks at your uncommitted change and lists files that past commits usually changed along with it: the migration that goes with the schema, the second copy of a constant. Mining co-changes for this is an established research idea; what is added here is a confidence bound and an honest test on your own repository (`novast bench --missing`), which hides one file at a time from 400 past commits:
+
+| Repository | Hidden file is the first suggestion | in the first three | Guessing the busiest three |
+| :--- | ---: | ---: | ---: |
+| ComfyUI | 31.9% | 41.4% | 7.5% |
+| Rust / JS monorepo | 21.1% | 32.1% | 4.2% |
+| text-generation-webui | 48.2% | 59.8% | 4.6% |
+| JS / TS CLI | 21.8% | 36.4% | 7.2% |
+
+It speaks up only at 60% confidence. Even there it also warns on 6–25% of commits that were complete, and catches 7–37% of the hidden files. Treat it as a reminder, not a gate.
+
 ## How it works
 
 1. **Index.** Tree-sitter parses every file not excluded by `.gitignore`, in parallel across all cores, into definitions: qualified names (`Server.handle`, `ns::Foo::run` → `ns.Foo.run`, Go receivers), spans that include `export`, decorators and doc comments, the body rows a signature view hides, and the names each definition references. The index is cached per file by size and modification time, so later runs only re-parse what changed.
@@ -204,6 +244,9 @@ novast context src/app.ts:42 --budget 4000         # context for a cursor
 novast context src/app.ts:42 --json                # + list of included definitions
 novast context src/app.ts:42 --map-ratio 0.25      # cache-friendly repo map first
 novast context src/app.ts:42 -b 8000 --coverage 0.8  # smallest budget reaching ~80%
+novast locate "retry failed uploads"               # where to start, no cursor needed
+novast context src/app.ts:42 --task "retry uploads"  # let the task steer the choice
+novast missing                                     # files you may have forgotten to change
 novast context src/app.ts:42 --explain             # P(need)/P(edit) per definition
 novast context src/app.ts:42 --session s.json      # skip what s.json says was sent
 novast --compress max context src/app.ts:42        # aliases; `apply --session` expands them
@@ -211,6 +254,7 @@ novast bench --compression                         # measure input/output token 
 novast pointer src/app.ts:42 --toc 1000            # small base + priced table of contents
 novast expand src/types.ts::Payload                # pull one entry
 novast rename oldName newName --dry-run            # syntax-aware rename, 0 model tokens
+novast bench --task --locate --missing             # measure the task features on your history
 novast bench --pager --mechanical                  # measure pull vs push, zero-token share
 novast map --budget 2000                           # most central definitions
 novast skeleton src/app.ts                         # bodies hidden
@@ -241,7 +285,7 @@ export NOVAST_PROVIDER=anthropic     # optional, default: openai
 { "mcpServers": { "novast": { "command": "novast", "args": ["mcp"] } } }
 ```
 
-Tools: `novast_context` (with `coverage` and per-session delta, on by default), `novast_pointer`, `novast_expand`, `novast_rename`, `novast_reset`, `novast_map`, `novast_skeleton`, `novast_symbol`, `novast_references`, `novast_apply` (reports signature drift). The server starts in the client's working directory; pass `--root <dir>` to choose another.
+Tools: `novast_context` (with `coverage` and per-session delta, on by default), `novast_pointer`, `novast_expand`, `novast_rename`, `novast_locate`, `novast_missing`, `novast_reset`, `novast_map`, `novast_skeleton`, `novast_symbol`, `novast_references`, `novast_apply` (reports signature drift). The server starts in the client's working directory; pass `--root <dir>` to choose another.
 
 ### VS Code
 
@@ -275,6 +319,8 @@ file_share = 0.15          # restart mass on the target's file
 cochange_share = 0.15      # restart mass on files that change with it
 max_defs = 12              # names defined more often are too ambiguous to link
 member_to_free = 1.0       # weight of `obj.name` → free function `name`
+task_share = 0.05          # restart mass from the task's words (with --task)
+memory_share = 0.05        # restart mass from similar past commits (with --task)
 
 [pack]
 sig_value = 0.85           # value of a signature relative to a full body (rank mode)
@@ -292,6 +338,16 @@ values = false             # pack by learned values (set only if it wins held-ou
 `NOVAST_CONFIG=<file>` uses another configuration file without touching the repository.
 
 Add a `.novastignore` (gitignore syntax) to exclude more paths.
+
+## Safety
+
+Model output is treated as untrusted input:
+
+- **Writes stay in the workspace.** Absolute paths, `..`, and symbolic links that lead outside are refused, and so is anything inside `.git` in any spelling, because a planted hook would run commands.
+- **All or nothing.** A batch is checked and staged first. If any write fails, files already replaced are restored.
+- **Your edits win.** If a file changed on disk after the edit was planned, nothing is written. Files that are not UTF-8 text are never overwritten. CRLF files stay CRLF.
+- **Renames refuse to guess.** Shadowing locals and name collisions stop the rename. Object keys and unrelated members are left alone and listed.
+- **Fuzzed.** The test suite feeds 1,800 corrupted source files and 3,000 corrupted model replies through the engine.
 
 ## Limits
 

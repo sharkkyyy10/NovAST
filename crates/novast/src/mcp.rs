@@ -21,6 +21,7 @@ fn tools() -> Value {
                 "line": {"type": "integer", "minimum": 1, "description": "1-based cursor line"},
                 "budget": {"type": "integer", "minimum": 200, "default": 4000, "description": "Token budget"},
                 "map_ratio": {"type": "number", "minimum": 0, "maximum": 0.9, "default": 0, "description": "Share of the budget for a cursor-independent repo map placed first (cache-friendly)"},
+                "task": {"type": "string", "description": "What the edit is for, in plain words. Steers which code is chosen; pass it whenever you know it"},
                 "coverage": {"type": "number", "minimum": 0, "maximum": 1, "description": "Use the smallest budget (up to `budget`) whose expected coverage reaches this"},
                 "delta": {"type": "boolean", "default": true, "description": "Skip definitions already sent in full earlier in this session and unchanged since"},
                 "compress": {"type": "string", "enum": ["none", "safe", "max"], "description": "none = exact rows; safe = no blank/comment rows in bodies (default); max = also identifier aliases, which novast_apply expands back"}
@@ -32,6 +33,7 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "file": {"type": "string"}, "line": {"type": "integer", "minimum": 1},
                 "budget": {"type": "integer", "minimum": 200, "default": 1000},
+                "task": {"type": "string", "description": "What the edit is for, in plain words"},
                 "toc": {"type": "integer", "minimum": 50, "default": 300}
             }, "required": ["file", "line"]}
         },
@@ -48,6 +50,21 @@ fn tools() -> Value {
                 "file": {"type": "string", "description": "Which definition, if the name is defined in several files"},
                 "dry_run": {"type": "boolean", "default": false}
             }, "required": ["old", "new"]}
+        },
+        {
+            "name": "novast_locate",
+            "description": "Where to start: files most likely to hold the work described in plain words, with matching definitions and lines. Uses the words in the code and what similar past commits changed. Call it before searching the repository.",
+            "inputSchema": {"type": "object", "properties": {
+                "task": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8}
+            }, "required": ["task"]}
+        },
+        {
+            "name": "novast_missing",
+            "description": "Files that past commits usually changed together with these, but that are not in the change: what you may have forgotten. Call it before finishing a change.",
+            "inputSchema": {"type": "object", "properties": {
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Changed files relative to the repository root (default: everything changed since the last commit)"},
+                "min_confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.6}
+            }}
         },
         {
             "name": "novast_reset",
@@ -97,6 +114,17 @@ struct Session {
     aliases: Vec<(String, String)>,
 }
 
+/// Run a tool; a panic becomes an error reply and a fresh workspace, not a dead server.
+fn guarded(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Result<String, String> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(ws, sess, name, args)));
+    r.unwrap_or_else(|_| {
+        if let Ok(fresh) = Workspace::open(&ws.root.clone(), true) {
+            *ws = fresh;
+        }
+        Err(format!("internal error in {name}; the workspace was reloaded"))
+    })
+}
+
 fn call(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Result<String, String> {
     ws.refresh().map_err(|e| e.to_string())?;
     match name {
@@ -105,6 +133,7 @@ fn call(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Res
             let line = args.get("line").and_then(Value::as_u64).ok_or("missing integer argument `line`")? as u32;
             let mut req = Request::new(file, line, args.get("budget").and_then(Value::as_u64).unwrap_or(4000) as u32);
             req.map_ratio = args.get("map_ratio").and_then(Value::as_f64).unwrap_or(0.0);
+            req.task = args.get("task").and_then(Value::as_str).map(str::to_string);
             req.coverage = args.get("coverage").and_then(Value::as_f64);
             let delta = args.get("delta").and_then(Value::as_bool).unwrap_or(true);
             if delta {
@@ -132,7 +161,8 @@ fn call(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Res
         "novast_pointer" => {
             let file = ws.rel(arg_str(args, "file")?);
             let line = args.get("line").and_then(Value::as_u64).ok_or("missing integer argument `line`")? as u32;
-            let req = Request::new(file, line, args.get("budget").and_then(Value::as_u64).unwrap_or(1000) as u32);
+            let mut req = Request::new(file, line, args.get("budget").and_then(Value::as_u64).unwrap_or(1000) as u32);
+            req.task = args.get("task").and_then(Value::as_str).map(str::to_string);
             let p = context::pointer(ws, &req, args.get("toc").and_then(Value::as_u64).unwrap_or(300) as u32).map_err(|e| e.to_string())?;
             Ok(p.text)
         }
@@ -157,7 +187,30 @@ fn call(ws: &mut Workspace, sess: &mut Session, name: &str, args: &Value) -> Res
                 weave::write(ws, &plan.changes).map_err(|e| e.to_string())?;
             }
             let diffs: String = plan.changes.iter().map(|c| c.diff.as_str()).collect();
-            Ok(format!("{} occurrences in {} file(s)\n{diffs}", plan.occurrences, plan.changes.len()))
+            let left = if plan.left_alone.is_empty() {
+                String::new()
+            } else {
+                format!("\nleft alone (same spelling, different thing): {}", plan.left_alone.join(", "))
+            };
+            Ok(format!("{} occurrences in {} file(s)\n{diffs}{left}", plan.occurrences, plan.changes.len()))
+        }
+        "novast_locate" => {
+            let mut p = novast_engine::task::locate(&ws.index, &ws.history, arg_str(args, "task")?, 0, 1.0, 1.0);
+            p.truncate(args.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 50) as usize);
+            Ok(report::locate_text(&p))
+        }
+        "novast_missing" => {
+            let top = novast_engine::git::toplevel(&ws.root).ok_or("not a git repository")?;
+            let touched: Vec<String> = match args.get("files").and_then(Value::as_array) {
+                Some(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                None => novast_engine::git::changed_files(&top).map_err(|e| e.to_string())?,
+            };
+            let h = novast_engine::git::History::load(&top, novast_engine::workspace::HISTORY_COMMITS);
+            let mut m = novast_engine::task::missing(&h, &touched, 0, |f| top.join(f).exists());
+            let min = args.get("min_confidence").and_then(Value::as_f64).unwrap_or(0.6);
+            m.retain(|x| x.confidence >= min);
+            m.truncate(10);
+            Ok(report::missing_text(&m, touched.len()))
         }
         "novast_reset" => {
             let n = sess.seen.len();
@@ -244,7 +297,7 @@ pub fn serve(root: &Path) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match call(&mut ws, &mut sess, name, &args) {
+                Ok(match guarded(&mut ws, &mut sess, name, &args) {
                     Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                     Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
                 })

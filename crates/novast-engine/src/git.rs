@@ -1,13 +1,22 @@
 //! Thin wrappers over the `git` binary: co-change history and snapshots of past trees.
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(root).args(args).stderr(Stdio::piped()).output().context("failed to run git")?;
+    // quotepath: keep non-ASCII file names readable. fsmonitor: never run a configured hook.
+    let out = Command::new("git")
+        .args(["-c", "core.quotepath=off", "-c", "core.fsmonitor=false"])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to run git")?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -27,27 +36,43 @@ pub fn prefix(root: &Path) -> String {
 #[derive(Default, Clone)]
 pub struct History {
     pub commits: Vec<(String, Vec<String>)>,
+    /// Subject line of each commit, in the same order.
+    pub subjects: Vec<String>,
+    words: OnceLock<Vec<BTreeSet<String>>>,
 }
 
 /// Commits that touch more files than this are refactors/merges and carry no signal.
-const MAX_FILES_PER_COMMIT: usize = 40;
+pub const MAX_FILES_PER_COMMIT: usize = 40;
 
 impl History {
     pub fn load(root: &Path, max_commits: usize) -> History {
         let n = format!("-n{max_commits}");
-        let Ok(log) = git(root, &["log", "--no-merges", "--name-only", "--format=%x1e%H", &n, "--", "."]) else {
+        let Ok(log) = git(root, &["log", "--no-merges", "--name-only", "--format=%x1e%H%x1f%s", &n, "--", "."]) else {
             return History::default();
         };
         let pre = prefix(root);
         let mut commits = Vec::new();
+        let mut subjects = Vec::new();
         for chunk in log.split('\x1e').filter(|c| !c.trim().is_empty()) {
             let mut lines = chunk.lines();
-            let hash = lines.next().unwrap_or("").trim().to_string();
+            let (hash, subject) = lines.next().unwrap_or("").split_once('\x1f').unwrap_or_default();
             let files: Vec<String> =
                 lines.map(str::trim).filter(|l| !l.is_empty()).filter_map(|l| l.strip_prefix(pre.as_str()).map(str::to_string)).collect();
-            commits.push((hash, files));
+            commits.push((hash.trim().to_string(), files));
+            subjects.push(subject.trim().to_string());
         }
-        History { commits }
+        History { commits, subjects, words: OnceLock::new() }
+    }
+
+    /// History from `(subject, files)` pairs, newest first.
+    pub fn from_parts(parts: Vec<(String, Vec<String>)>) -> History {
+        let (subjects, files): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        History { commits: files.into_iter().map(|f| (String::new(), f)).collect(), subjects, words: OnceLock::new() }
+    }
+
+    /// Keywords of every subject (computed once).
+    pub fn keywords(&self) -> &[BTreeSet<String>] {
+        self.words.get_or_init(|| self.subjects.iter().map(|s| crate::task::keywords(s)).collect())
     }
 
     /// Normalized co-change score of every file against `file`, using only commits
@@ -137,4 +162,18 @@ pub fn ls_tree(root: &Path, rev: &str) -> Result<Vec<(String, String)>> {
             Some((m.next()?.to_string(), path.to_string()))
         })
         .collect())
+}
+
+/// Files changed since the last commit (staged, unstaged and untracked), relative to the top.
+pub fn changed_files(top: &Path) -> Result<Vec<String>> {
+    let out = git(top, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let mut files = Vec::new();
+    let mut it = out.split('\0').filter(|s| s.len() > 3);
+    while let Some(e) = it.next() {
+        files.push(e[3..].to_string());
+        if e.starts_with('R') || e.starts_with('C') {
+            it.next(); // the old name follows
+        }
+    }
+    Ok(files)
 }
