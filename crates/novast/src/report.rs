@@ -49,7 +49,15 @@ pub fn references_text(ws: &Workspace, name: &str) -> String {
 }
 
 pub fn bench_table(r: &Report) -> String {
-    let mut out = format!("History replay: {} commits, {} needs  ({})\n\n", r.cases, r.needs, r.repo);
+    let mut out = format!(
+        "History replay: {} commits, {} needs: {} changed, {} newly used ({} more names could not be tied to a definition)  ({})\n\n",
+        r.cases,
+        r.needs,
+        r.needs - r.used,
+        r.used,
+        r.unresolved,
+        r.repo
+    );
     out.push_str("budget  method     recall  edit-recall  predicted  avg tokens  max tokens  avg ms\n");
     out.push_str("------  --------  -------  -----------  ---------  ----------  ----------  ------\n");
     let mut budgets: Vec<u32> = r.scores.iter().map(|s| s.budget).collect();

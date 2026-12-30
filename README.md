@@ -58,24 +58,26 @@ mod tests {
 
 `novast bench` replays your repository's git history. For each past commit it rebuilds the tree as it was just before, puts the cursor where the change starts, and checks whether the context contained what the commit actually needed:
 
-- **recall**: definitions the commit changed elsewhere, or newly started using, that the context showed in any form;
+- **recall**: definitions the commit changed elsewhere, or newly started using, that the context showed in any form. A new use counts only when the syntax ties it to one definition (same file, import, package, `self`, imported module, named type); names that would need type inference are left out, and the bench reports how many;
 - **edit-recall**: definitions the commit changed that the context showed in full.
 
 Results on 40 recent commits per repository, at a 4,000-token budget:
 
 | Repository | Size | NovAST recall | Skeleton baseline | Cursor window baseline |
 | :--- | :--- | ---: | ---: | ---: |
-| ComfyUI (Python) | 1,006 files, 22k definitions | **54.2%** | 17.6% | 10.6% |
-| text-generation-webui (Python) | 73 files, 1.1k definitions | **76.2%** | 37.6% | 18.2% |
-| Rust / JS monorepo (private) | 953 files, 5k definitions | **52.4%** | 24.2% | 11.4% |
-| JS / TS CLI (private) | 333 files, 2.3k definitions | **60.9%** | 11.5% | 7.6% |
+| ComfyUI (Python) | 1,006 files, 22k definitions | **59.2%** | 46.4% | 28.3% |
+| text-generation-webui (Python) | 73 files, 1.1k definitions | **80.0%** | 40.7% | 24.0% |
+| Rust / JS monorepo (private) | 953 files, 5k definitions | **55.3%** | 27.0% | 16.8% |
+| JS / TS CLI (private) | 333 files, 2.3k definitions | **51.3%** | 17.0% | 16.5% |
 
 - *Skeleton baseline:* signatures of the target file and its sibling files.
 - *Cursor window baseline:* raw lines around the cursor, which is what copy-pasting gives you.
 
 Across these queries, no output went over its budget.
 
-These measurements also show a limit. On **edit-recall**, the raw window still does better on three of the four repositories (e.g. 32% vs 20% on ComfyUI): neighboring functions in the same file often change together, and a window shows them in full while NovAST shows most as signatures. A proximity prior narrows the gap, but does not close it. Run it on your own code:
+Earlier versions of this page counted a new use as covered when *any* definition with the same name was shown, so an unrelated `url` or `get` could score. These figures count only the definition that is really meant. The baselines gained the most from the correction, above all on ComfyUI.
+
+These measurements also show a limit. On **edit-recall**, the raw window still does better on three of the four repositories (e.g. 33% vs 21% on ComfyUI): neighboring functions in the same file often change together, and a window shows them in full while NovAST shows most as signatures. A proximity prior narrows the gap, but does not close it. Run it on your own code:
 
 ```bash
 novast bench                     # recall table at 1k/2k/4k/8k tokens
@@ -89,9 +91,9 @@ novast bench --tune --write      # fit weights and a model to this repo → .nov
 
 A logistic model over 21 features predicts, for each candidate, P(needed) and P(edited by the same change). The features include rank score and position, same file and distance from the cursor, same directory, git co-change, direct uses in either direction, kind, size, name specificity, and test paths.
 
-- **Coverage estimates and auto-budget: shipped by default.** The prior was trained on 240 commits from four repositories. On held-out commits after per-repo `--tune`, predicted coverage was within 5–12 points of measured recall (60.0% vs 52.9%, 80.7% vs 68.6%, 61.2% vs 65.9%, 79.3% vs 74.7%). Treat it as a guide, not a guarantee.
-- **Packing by learned values: per repository, only when it wins.** Trained on three repositories and tested on the fourth, learned values did *not* beat PageRank values in general; they won on one repo and lost or tied on the others. Rank scores therefore remain the default. Per-repo tuning switched to learned values on the Rust/JS monorepo, where it raised the held-out objective from 0.710 to 0.761, and correctly stayed with rank scores on the other three.
-- **Rejected after measuring:** treating `obj.name` as member-only (no links to free functions) cut recall by up to 8 points, because Python and JS call module functions as `module.fn()`. It remains a tunable weight (`member_to_free`), defaulting to 1.0.
+- **Coverage estimates and auto-budget: shipped by default, best after `--tune`.** The prior was trained on 240 commits from four repositories. On held-out commits after per-repo `--tune`, predicted coverage was within 0–12 points of measured recall (73.5% vs 61.8%, 64.9% vs 75.4%, 79.9% vs 80.3%, 54.7% vs 55.1%). On two repositories it had never seen, without tuning, it was about 20 points too optimistic (70% vs 49%, 65% vs 47%). Tune before relying on `--coverage`.
+- **Packing by learned values: per repository, only when it wins.** On two repositories outside the training set (scrapy and fzf), learned values raised recall at 4,000 tokens by 2.1 and 1.1 points over rank scores, and moved edit-recall by +2.6 and −1.6. That is too small and too mixed to change the default. Per-repo tuning switched to learned values on ComfyUI and the Rust/JS monorepo, where they won on held-out commits, and stayed with rank scores on the other two.
+- **Rejected after measuring:** treating `obj.name` as member-only (no links to free functions) cut recall by up to 8 points (measured with the older name-based recall), because Python and JS call module functions as `module.fn()`. It remains a tunable weight (`member_to_free`), defaulting to 1.0.
 
 ### Sessions
 
@@ -99,12 +101,12 @@ An agent usually visits several places in one task. `novast bench --sessions` re
 
 | Repository | Re-send everything (4k per call) | Delta (4k per call) |
 | :--- | ---: | ---: |
-| ComfyUI | 59.5% | **62.7%** |
-| text-generation-webui | 78.7% | **80.5%** |
-| Rust / JS monorepo | 52.5% | **64.8%** |
-| JS / TS CLI | 65.2% | **68.0%** |
+| ComfyUI | 64.7% | **65.8%** |
+| text-generation-webui | 83.7% | **85.0%** |
+| Rust / JS monorepo | 54.2% | **66.0%** |
+| JS / TS CLI | 55.1% | **58.9%** |
 
-Delta matched or beat re-sending everything on every repository at every budget tested (1k, 2k, 4k).
+Delta matched or beat re-sending everything on every repository at every budget tested (1k, 2k, 4k, 8k).
 
 ### Compression: input and output, measured on real commits
 
@@ -114,10 +116,10 @@ Delta matched or beat re-sending everything on every repository at every budget 
 
 | Repository | Files it drew on | Sent | Reduction vs those files | vs whole repository |
 | :--- | ---: | ---: | ---: | ---: |
-| ComfyUI | ~280k tokens | ~3.9k | **98.6%** | 99.88% |
-| text-generation-webui | ~140k tokens | ~3.9k | **97.2%** | 98.73% |
-| Rust / JS monorepo | ~63k tokens | ~3.8k | **94.0%** | 98.82% |
-| JS / TS CLI | ~185k tokens | ~3.9k | **97.9%** | 99.62% |
+| ComfyUI | ~285k tokens | ~3.9k | **98.6%** | 99.9% |
+| text-generation-webui | ~140k tokens | ~3.9k | **97.2%** | 98.7% |
+| Rust / JS monorepo | ~64k tokens | ~3.7k | **94.2%** | 98.8% |
+| JS / TS CLI | ~178k tokens | ~3.9k | **97.8%** | 99.6% |
 
 That reduction comes almost entirely from *selection*. Encoding can't add much on top: source code only compresses a few times even with gzip, and a model can't read gzip.
 
@@ -125,10 +127,10 @@ What encoding buys instead is recall at the same budget, because more definition
 
 | Repository | `none` | `safe` (default) | `max` |
 | :--- | ---: | ---: | ---: |
-| ComfyUI | 54.7% | 55.0% | **56.6%** |
-| text-generation-webui | 76.2% | 76.2% | **77.3%** |
-| Rust / JS monorepo | 52.4% | 54.0% | **58.5%** |
-| JS / TS CLI | 61.5% | 62.2% | **69.7%** |
+| ComfyUI | 58.6% | 59.2% | **60.6%** |
+| text-generation-webui | 80.0% | 80.0% | **81.3%** |
+| Rust / JS monorepo | 56.6% | 55.3% | **57.4%** |
+| JS / TS CLI | 50.4% | 51.3% | **64.3%** |
 
 - **`safe`** drops blank rows, and comment rows inside function bodies. Doc comments stay.
 - **`max`** also drops non-doc comments, and replaces long identifiers with single-token aliases declared once: `## aliases: α=previousConfigurationDescriptor β=…`. An alias is kept only if a recount with the real tokenizer proves it saves tokens. The saved budget is spent on more code (the knapsack is re-solved with the freed capacity). Aliases stay stable across a session. Every edit path (`edit`, MCP `novast_apply`, `apply --session`) expands them back losslessly before anything is applied.
@@ -137,10 +139,10 @@ What encoding buys instead is recall at the same budget, because more definition
 
 | Repository | Definitions changed | Rewrite whole files | `replace_symbol` | `edit_symbol` |
 | :--- | ---: | ---: | ---: | ---: |
-| ComfyUI | 167 | 978k | 202k (−79.4%) | **46k (−95.3%)** |
-| text-generation-webui | 78 | 482k | 84k (−82.7%) | **12k (−97.6%)** |
-| Rust / JS monorepo | 101 | 425k | 248k (−41.6%) | **52k (−87.7%)** |
-| JS / TS CLI | 72 | 670k | 168k (−75.0%) | **11k (−98.4%)** |
+| ComfyUI | 174 | 1,026k | 205k (−80.0%) | **47k (−95.4%)** |
+| text-generation-webui | 93 | 563k | 101k (−82.0%) | **14k (−97.5%)** |
+| Rust / JS monorepo | 120 | 482k | 289k (−40.0%) | **62k (−87.1%)** |
+| JS / TS CLI | 108 | 972k | 223k (−77.1%) | **19k (−98.1%)** |
 
 `edit_symbol` is a find/replace scoped to one definition; the find text only has to be unique inside that definition. Matching tolerates blank lines, comment-only lines and indentation that compression hid from the model.
 
@@ -160,17 +162,19 @@ The model then calls `novast_expand` for only the entries it decides it needs. `
 
 | Repository | Push, packed 4,000 | Pull, agent expands what it needs | Pull, learned model picks | Pull, blind top-8 |
 | :--- | :--- | :--- | :--- | :--- |
-| ComfyUI | 55.0% / 20.7% @ 3,907 | 47.2% / **41.0%** @ 3,599 | 22.7% @ 2,281 | 27.3% @ 4,754 |
-| text-generation-webui | 76.2% / 20.3% @ 3,888 | **78.5% / 59.5% @ 2,995** | 42.0% @ 2,045 | 51.4% @ 7,127 |
-| Rust / JS monorepo | 54.0% / 28.9% @ 3,700 | **63.6% / 46.5% @ 3,555** | 31.4% @ 1,606 | 39.9% @ 10,438 |
-| JS / TS CLI | 62.2% / 12.2% @ 3,891 | **67.8% / 47.3% @ 3,467** | 38.8% @ 1,955 | 47.0% @ 6,252 |
+| ComfyUI | 59.2% / 21.0% @ 3,906 | 58.6% / **42.1%** @ 3,344 | 32.2% @ 2,114 | 40.0% @ 4,766 |
+| text-generation-webui | 80.0% / 19.8% @ 3,895 | **83.3% / 58.3% @ 3,217** | 42.7% @ 2,274 | 51.3% @ 8,210 |
+| Rust / JS monorepo | 55.3% / 27.8% @ 3,696 | **68.9% / 48.9% @ 3,701** | 34.0% @ 1,912 | 45.9% @ 9,301 |
+| JS / TS CLI | 51.3% / 13.6% @ 3,887 | **63.0% / 47.3% @ 3,272** | 32.6% @ 2,106 | 39.6% @ 6,423 |
 
-(recall / edit-recall @ mean tokens sent). With a 2,500-token table of contents, the needs-aware agent beats *8,000* pushed tokens on three repositories, using 4,500–5,400 tokens.
+(recall / edit-recall @ mean tokens sent). With a 2,500-token table of contents, the needs-aware agent beats *8,000* pushed tokens on three repositories, using 4,600–5,100 tokens, and ties them on ComfyUI.
 
 What this shows, and what it does not:
-- **The table of contents is the cheapest form of context there is.** It tells the model *what exists* for a few tokens per definition. When the agent expands exactly what the change needs, it beats pushing on recall in three of four repositories, at fewer tokens, and multiplies edit-recall by 2 to 4.
+- **The table of contents is the cheapest form of context there is.** It tells the model *what exists* for a few tokens per definition. When the agent expands exactly what the change needs, it beats pushing on recall in three of four repositories, at similar or fewer tokens, and multiplies edit-recall by 2 to 4.
 - **That agent is an upper bound.** It knows the answer (what the commit touched). A pulling agent is only as good as its own judgment of the task.
-- **Nothing NovAST knows can stand in for that judgment.** Expanding by the learned model's P(need), or blindly taking the top entries, does far worse than pushing: whatever ranking knows, pushing already used. Pull pays off only when the model reading the request decides. That can't be measured here without calling a model, so `context` (push) stays the default and `pointer` is there for agents that plan.
+- **Ranking cannot stand in for that judgment.** Expanding by the learned model's P(need), or blindly taking the top entries, does far worse than pushing: whatever ranking knows, pushing already used.
+- **A strong model can; a small one cannot.** Real models were given the issue text and the table of contents for past commits of scrapy and fzf (140 commits with something needed on the list). At equal tokens, Gemini Helium chose 43% of the needed definitions on the list, against 24% for the learned ranker and 17% for random picks. `qwen2.5-coder:7b` chose 8%, no better than random. Details: [research/push-pull](research/push-pull/RESULTS.md).
+- **Which to use.** Against packed push at the same number of context tokens, Gemini's pull showed more of the code to be edited in full (26% vs 18%) but fewer of the needed definitions in any form (42% vs 55%), and it spent about 4,900 output tokens deciding. `context` (push) therefore stays the default; `pointer` is for strong models that plan.
 
 ### Zero-token changes: measured
 
@@ -201,7 +205,7 @@ comfy_api_nodes/nodes_heygen.py  HeyGenVoiceCloneNode.define_schema:1098 HeyGenV
 
 Settings were chosen on the first two repositories only. The "another commit's subject" column is the control: the same machinery with the wrong task.
 
-The same signals steer ranking when you pass `--task` to `context` or `pointer`; `novast edit` always passes your request. At 4,000 tokens, recall moved from 55.0% to 55.3%, 54.0% to 60.1%, 76.2% to 80.1% and 62.2% to 64.5% (same order as the table). The wrong-task control stayed within about half a point of having no task.
+The same signals steer ranking when you pass `--task` to `context` or `pointer`; `novast edit` always passes your request. At 4,000 tokens, recall moved from 59.2% to 58.9%, 55.3% to 62.3%, 80.0% to 86.0% and 51.3% to 55.7% (same order as the table). The wrong-task control stayed within 2.5 points of having no task.
 
 Limits: a commit subject is written *after* the work, by someone who knows the answer, so a vague request will do worse. Showing strong word matches in full was also tried; it raised edit-recall but cost more recall than it gained, so it is off by default (`task_bonus`).
 

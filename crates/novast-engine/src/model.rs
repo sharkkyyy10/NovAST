@@ -56,7 +56,7 @@ pub struct Model {
 
 impl Default for Model {
     fn default() -> Self {
-        // Prior trained on four repositories (Python, Rust/JS, JS/TS; 160 commits) with
+        // Prior trained on four repositories (Python, Rust/JS, JS/TS; 240 commits) with
         // `novast train`. Per-repository training (`novast bench --tune --write`) replaces it.
         Model {
             need: PRIOR_NEED.to_vec(),

@@ -60,7 +60,7 @@ fn replay_finds_needs_and_scores_methods() {
     assert_eq!(cases.len(), 1);
     let c = &cases[0];
     assert!(
-        c.used.contains(&"render".to_string()) || c.modified.iter().any(|(_, q)| q == "render"),
+        c.used.iter().any(|u| u.any.iter().any(|(_, q)| q == "render")) || c.modified.iter().any(|(_, q)| q == "render"),
         "render is needed: {:?} {:?}",
         c.used,
         c.modified

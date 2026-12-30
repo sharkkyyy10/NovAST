@@ -1,0 +1,26 @@
+items chosen per commit: {'model': 11.4, 'learned': 11.0, 'graph': 7.5, 'bm25': 5.0}
+mean tokens per chosen item: {'model': 88, 'learned': 90, 'graph': 133, 'bm25': 198}
+reachable 'used' needs: 291 most common: [('coroutine_test', 13), ('spider', 12), ('url', 10), ('response', 10), ('append', 9), ('encoding', 8), ('get_crawler', 8), ('get', 6), ('request', 6), ('type', 6), ('body', 6), ('send_keys', 6), ('until', 6), ('value', 5), ('build_from_crawler', 5), ('list', 5), ('items', 4), ('mockserver', 4), ('meta', 4), ('assert_equal', 4), ('current', 4), ('Offset', 3), ('engine', 3), ('ColorTheme', 3), ('info', 3)]
+model used hits: [('request_fingerprint', 1), ('text', 1), ('body', 1), ('meta', 1), ('url', 1), ('list', 1), ('acceptNth', 1), ('items', 1), ('isCurrentItemMatch', 1), ('isItemMatch', 1)]
+learned used hits: [('response', 10), ('spider', 8), ('request', 4), ('list', 4), ('get_crawler', 3), ('body', 3), ('url', 3), ('send_keys', 3), ('set', 2), ('join', 1), ('ttyin', 1), ('priority', 1)]
+all mean per commit, n = 79 {'model': 5.5, 'learned': 19.4, 'graph': 18.3, 'bm25': 9.4, 'random': 14.5, 'model, wrong issue': 6.5}
+   model − learned [-13.9, -19.2, -8.9] top 5 commits hold 21 % of needs
+strict mean per commit, n = 50 {'model': 8.8, 'learned': 9.4, 'graph': 15.7, 'bm25': 11.4, 'random': 8.0, 'model, wrong issue': 7.8}
+   model − learned [-0.5, -8.6, 7.5] top 5 commits hold 33 % of needs
+modified definitions, contents 1000 {'not listed': 219, 'in the base (any form)': 168, 'listed, not chosen': 156, 'listed, chosen': 15, 'not listed, but asked for anyway': 4} total 562
+
+sample of listed but not chosen ( 156 ):
+9ed971cc | Add key binding options for {ctrl,alt}-{backspace,del,left,right} | needed src/tui/eventtype_string.go::_EventType_index | asked ['src/options.go::parseKeyChords', 'src/terminal.go::defaultKeymap', 'src/tui/tui.go::CtrlLeft']
+e6ad01fb | No-filter / pager mode | needed src/tui/tui.go::NoColorTheme | asked ['src/options.go::Options', 'src/terminal.go::Terminal', 'src/tui/tui.go::Event']
+e1620002 | DNSCACHE_ENABLED not respected when in Spider.custom_settings | needed scrapy/crawler.py::CrawlerProcessBase.__init__ | asked ['scrapy/crawler.py::Crawler._apply_settings', 'scrapy/settings/__init__.py::Settings.set', 'scrapy/spiders/__init__.py::Spider.update_settings']
+506555bf | Add possibility to use Selector (bytes) added in parsel 1.8.0. | needed tests/test_selector.py::test_jmespath_not_available | asked ['scrapy/selector/unified.py::Selector.__init__', 'scrapy/http/response/__init__.py::Response.text']
+b56d614b | Support ANSI colored and styled underlines | needed src/tui/light.go::LightWindow.csiColor | asked ['src/ansi.go::nextAnsiEscapeSequence', 'src/terminal.go::Terminal.printHighlighted', 'src/terminal.go::Terminal.printColoredString']
+f3ca0b13 | fzf mangles OSC8 hyperlinks if the path contains unicode | needed src/ansi.go::nextAnsiEscapeSequence | asked ['src/ansi.go::interpretCode', 'src/ansi.go::parseAnsiCode', 'src/ansi.go::toAnsiStringUl']
+bb93093b | Provide a way to propagate an exit code from a Spider | needed scrapy/core/engine.py::ExecutionEngine._spider_idle | asked ['scrapy/core/engine.py::ExecutionEngine.close_spider_async', 'scrapy/crawler.py::Crawler.crawl', 'scrapy/spiders/__init__.py::Spider']
+e6ad01fb | No-filter / pager mode | needed src/tui/tui.go::EmptyTheme | asked ['src/options.go::Options', 'src/terminal.go::Terminal', 'src/tui/tui.go::Event']
+3f94bcb5 | Problem using 'execute' action invoked via HTTP POST-request | needed src/tui/tcell.go::FullscreenRenderer.GetChar | asked ['src/tui/light.go::LightRenderer.escSequence', 'src/tui/light.go::LightRenderer.GetChar', 'src/tui/light.go::LightRenderer.updateTerminalSize']
+f44abb91 | Why not apply #546 to FEED_URI / FEED_FORMAT? | needed scrapy/utils/conf.py::feed_complete_default_values_from_settings | asked ['scrapy/extensions/feedexport.py::FeedExporter.__init__', 'scrapy/settings/__init__.py::Settings', 'scrapy/exceptions.py::NotConfigured']
+247d168a | [BUG][bg-transform-*] Background processes don't get killed when fzf exits | needed src/terminal.go::Terminal | asked ['src/terminal.go::Terminal.Loop', 'src/options.go::Options', 'src/core.go::Run']
+bb93093b | Provide a way to propagate an exit code from a Spider | needed scrapy/core/engine.py::ExecutionEngine._process_start_next | asked ['scrapy/core/engine.py::ExecutionEngine.close_spider_async', 'scrapy/crawler.py::Crawler.crawl', 'scrapy/spiders/__init__.py::Spider']
+a0233152 | Unable to parse shift_jis encoded page that doesn't specify encoding | needed scrapy/http/response/text.py::TextResponse._auto_detect_fun | asked ['scrapy/http/response/text.py::TextResponse._body_inferred_encoding', 'scrapy/http/response/text.py::TextResponse._headers_encoding', 'scrapy/http/response/text.py::TextResponse.text']
+e6ad01fb | No-filter / pager mode | needed src/options.go::parseTheme | asked ['src/options.go::Options', 'src/terminal.go::Terminal', 'src/tui/tui.go::Event']

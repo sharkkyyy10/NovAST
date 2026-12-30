@@ -69,7 +69,7 @@ Under `max`, the rendered context is aliased. Identifiers that are long enough a
 
 ## Model (`model.rs`, `prior.rs`)
 
-`prepare` computes 21 features per candidate. Logistic regression (L2, full-batch Adam, unweighted so outputs stay probabilities) fits two heads on labeled candidates from history replay: *need* (the commit changed it, or used its name) and *edit* (the commit changed it). Training then:
+`prepare` computes 21 features per candidate. Logistic regression (L2, full-batch Adam, unweighted so outputs stay probabilities) fits two heads on labeled candidates from history replay: *need* (the commit changed it, or started to use it) and *edit* (the commit changed it). Training then:
 
 1. picks `edit_weight` (full-body value = P(need) + w·P(edit)) by the benchmark objective;
 2. sets `values` only if learned values beat rank scores by more than 0.005 on the training commits;
@@ -103,7 +103,7 @@ For each recent commit that touches at most 12 source files:
 2. The target is the modified file with the most changed lines, and the cursor is the first changed line.
 3. Ground truth:
    - *modified*: innermost definitions overlapping changed old-side rows, outside the target;
-   - *used*: names in added lines that resolve to existing definitions and that the target's own text does not already show.
+   - *used*: existing definitions the added lines start to use and that the target's own text does not already show. `resolve.rs` ties each name to a definition from the syntax: same file, import (relative paths exactly), same package, `self` and inherited members, imported module, or named type. Locals hide definitions. One use may accept several definitions (one per platform, or overloads). A name that needs type inference (`obj.name`) is counted as unresolved, not guessed.
 4. Co-change is computed only from commits older than the one being replayed, so the future never leaks in.
 
 `--tune` runs coordinate descent over seven weights on even-numbered cases, keeping them only if odd-numbered (held-out) cases do not get worse. It then trains the model on the even cases and keeps it only if it is at least as good as the prior on held-out cases. `--sessions` replays multi-hunk commits as one request per hunk, with and without delta. `novast train` pools cases from several repositories into one model.

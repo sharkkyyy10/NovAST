@@ -1,0 +1,43 @@
+cases: {'junegunn/fzf': 50, 'scrapy/scrapy': 50}
+
+## contents 1000: selection recall % (of needs listed and not in the base)
+chooser                   all strict      fzf   scrapy   spent
+ideal                   100.0  100.0    100.0    100.0    2012
+model                     5.4    8.8      4.8      5.9     998
+learned                  18.6   11.1     14.5     22.0     994
+graph                    16.2   15.2     14.0     18.0     994
+bm25                      9.1    8.2      3.4     13.7     995
+random                   15.2    8.9      9.7     19.6     994
+model, wrong issue        5.6    7.0      7.7      3.9     912
+learned, same count       5.4    4.1      3.4      7.1     190
+graph, same count         8.2   14.0     10.1      6.7    1390
+bm25, same count          3.0    2.3      1.0      4.7    1191
+needs reachable: 462 strict: 171 of all needs 1677
+  model − learned            all    -13.2 points [-18.1, -8.6]
+  model − learned            strict  -2.3 points [-10.9, +5.1]
+  model − bm25               all     -3.7 points [-8.3, +0.0]
+  model − bm25               strict  +0.6 points [-7.0, +7.2]
+  model − random             all     -9.8 points [-13.3, -6.3]
+  model − random             strict  -0.1 points [-5.0, +5.0]
+  model − model, wrong issue all     -0.2 points [-3.5, +2.7]
+  model − model, wrong issue strict  +1.8 points [-6.1, +8.4]
+
+## contents 1000: total recall, edit-recall, tokens sent
+ideal                   48.5  37.0    3978
+model                   23.4  16.9    2964
+learned                 26.1  10.0    2960
+bm25                    23.5   9.1    2960
+push, packed            40.8  16.5    2900
+push, window             9.6  16.0    2449
+push, base + bm25       22.8  10.1    2960
+push, base + random     21.3   6.9    2960
+  model − push, packed  recall      -17.4 [-20.6, -14.3]
+  model − push, window  recall      +13.8 [+10.7, +16.9]
+  model − push, packed  edit-recall  +0.4 [-3.5, +4.3]
+  model − push, window  edit-recall  +0.9 [-3.4, +4.8]
+model requests: {'served': 186, 'unlisted': 91, 'already': 42, 'over_cap': 30, 'unknown': 30, 'asked for nothing useful': 9, 'invalid': 0, 'cut off': 0}
+model input 2566, output 38 tokens, 1.7 s per commit; largest prompt 3263
+
+identical choice with the wrong issue: 12 of 100
+PILOT RULE: STOP (interval -18.1 to -8.6 points)
+STRICT, model − learned: interval -10.9 to +5.1 points

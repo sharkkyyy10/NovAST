@@ -42,7 +42,7 @@ fn is_name_leaf(n: Node) -> bool {
 }
 
 /// The object of `obj.name`, when `n` is the `name` part.
-fn member_object<'t>(n: Node<'t>) -> Option<Node<'t>> {
+pub(crate) fn member_object<'t>(n: Node<'t>) -> Option<Node<'t>> {
     let p = n.parent()?;
     ["object", "operand", "expression", "receiver", "argument", "value"]
         .iter()
@@ -50,7 +50,7 @@ fn member_object<'t>(n: Node<'t>) -> Option<Node<'t>> {
 }
 
 /// Is `n` a variable or parameter introduced inside a function?
-fn is_local_binding(n: Node) -> bool {
+pub(crate) fn is_local_binding(n: Node) -> bool {
     let Some(p) = n.parent() else { return false };
     let k = p.kind();
     if k.contains("parameter") || k == "closure_parameters" || k == "lambda_parameters" {

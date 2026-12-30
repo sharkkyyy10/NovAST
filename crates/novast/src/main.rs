@@ -472,6 +472,8 @@ fn run() -> Result<()> {
                 repo: root.display().to_string(),
                 cases: cases.len(),
                 needs: cases.iter().map(|c| c.modified.len() + c.used.len()).sum(),
+                used: cases.iter().map(|c| c.used.len()).sum(),
+                unresolved: cases.iter().map(|c| c.unresolved.len()).sum(),
                 scores,
             };
             let comp = if *compression {

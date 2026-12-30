@@ -5,10 +5,11 @@
 //!
 //! * **modified** — definitions the commit changed (outside the target). An editor
 //!   needs these in full.
-//! * **used** — existing definitions whose names the commit's added lines introduce
-//!   and that the target alone does not show.
+//! * **used** — existing definitions the commit's added lines start to use, resolved from
+//!   the syntax (see `resolve`). A name that cannot be tied to a definition is not
+//!   counted: sharing the spelling of `url` or `get` is not a need.
 //!
-//! `recall` counts a need as covered when its definition appears in any form;
+//! `recall` counts a need as covered when that very definition appears in any form;
 //! `edit_recall` counts modified definitions shown in full.
 
 use crate::config::Config;
@@ -39,6 +40,13 @@ impl Default for Options {
     }
 }
 
+/// One use of an existing definition. Any of `any` (`(file, qual)`) satisfies it: usually
+/// one, more when the same function is written once per platform.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Use {
+    pub any: Vec<(String, String)>,
+}
+
 pub struct Case {
     pub commit: String,
     pub file: String,
@@ -47,7 +55,9 @@ pub struct Case {
     pub visits: Vec<u32>,
     pub target: Option<String>,
     pub modified: Vec<(String, String)>,
-    pub used: Vec<String>,
+    pub used: Vec<Use>,
+    /// New names that some definition has but that could not be resolved, so not counted.
+    pub unresolved: Vec<String>,
     pub position: usize,
     /// The commit's subject line: the request, as its author summed it up.
     pub subject: String,
@@ -75,6 +85,10 @@ pub struct Report {
     pub repo: String,
     pub cases: usize,
     pub needs: usize,
+    /// Of `needs`, definitions newly used rather than modified.
+    pub used: usize,
+    /// New names left out because the syntax does not say which definition they mean.
+    pub unresolved: usize,
     pub scores: Vec<Score>,
 }
 
@@ -87,6 +101,8 @@ struct FileDiff {
     path: String,
     hunks: Vec<Hunk>,
     added: Vec<String>,
+    /// Rows of the new text that were added, 0-based inclusive.
+    new_rows: Vec<(u32, u32)>,
 }
 
 fn parse_diff(diff: &str) -> Vec<FileDiff> {
@@ -98,14 +114,22 @@ fn parse_diff(diff: &str) -> Vec<FileDiff> {
         } else if let Some(p) = line.strip_prefix("+++ ") {
             let _new = p;
             match old_path.take() {
-                Some(op) => out.push(FileDiff { path: op, hunks: Vec::new(), added: Vec::new() }),
-                None => out.push(FileDiff { path: String::new(), hunks: Vec::new(), added: Vec::new() }),
+                Some(op) => out.push(FileDiff { path: op, hunks: Vec::new(), added: Vec::new(), new_rows: Vec::new() }),
+                None => out.push(FileDiff { path: String::new(), hunks: Vec::new(), added: Vec::new(), new_rows: Vec::new() }),
             }
         } else if let Some(h) = line.strip_prefix("@@ -") {
-            let spec = h.split_whitespace().next().unwrap_or("0");
-            let (s, c) = spec.split_once(',').unwrap_or((spec, "1"));
+            let mut it = h.split_whitespace();
+            let mut range = |sign: &str| -> (u32, u32) {
+                let spec = it.next().unwrap_or("0").trim_start_matches(sign);
+                let (s, c) = spec.split_once(',').unwrap_or((spec, "1"));
+                (s.parse().unwrap_or(0), c.parse().unwrap_or(1))
+            };
+            let (old, new) = (range("-"), range("+"));
             if let Some(f) = out.last_mut() {
-                f.hunks.push(Hunk { old_start: s.parse().unwrap_or(0), old_count: c.parse().unwrap_or(1) });
+                f.hunks.push(Hunk { old_start: old.0, old_count: old.1 });
+                if new.1 > 0 && new.0 > 0 {
+                    f.new_rows.push((new.0 - 1, new.0 + new.1 - 2));
+                }
             }
         } else if let Some(a) = line.strip_prefix('+') {
             if let Some(f) = out.last_mut() {
@@ -249,20 +273,29 @@ pub fn collect(root: &Path, opts: &Options, config: &Config) -> Result<Vec<Case>
             None => String::new(),
         };
         let visible: HashSet<&str> = words(&target_text).collect();
-        let modified_names: HashSet<&str> = modified.iter().map(|(_, q)| q.rsplit('.').next().unwrap_or(q)).collect();
-        let mut used: Vec<String> = Vec::new();
+        let mut used: Vec<Use> = Vec::new();
+        let mut unresolved: HashSet<String> = HashSet::new();
         for d in &diffs {
-            for l in &d.added {
-                for w in words(l) {
-                    if visible.contains(w) || modified_names.contains(w) {
-                        continue;
-                    }
-                    if let Some(defs) = index.defs.get(w) {
-                        let outside_target = defs.iter().any(|id| !(id.0 == fid && target.map(|t| t as u32 == id.1).unwrap_or(false)));
-                        if defs.len() <= config.rank.max_defs && outside_target {
-                            used.push(w.to_string());
-                        }
-                    }
+            let introduced: HashSet<&str> = d.added.iter().flat_map(|l| words(l)).filter(|w| !visible.contains(w)).collect();
+            if introduced.is_empty() || d.new_rows.is_empty() {
+                continue;
+            }
+            let Ok(after) = git::git(&top, &["show", &format!("{commit}:{}", d.path)]) else { continue };
+            let u = crate::resolve::uses(&index, &d.path, &after, &d.new_rows);
+            unresolved.extend(u.unresolved.into_iter().filter(|n| introduced.contains(n.as_str())));
+            for ids in u.found {
+                if !introduced.contains(index.sym(ids[0]).name.as_str()) {
+                    continue;
+                }
+                let is_target = |id: &crate::index::SymId| {
+                    id.0 == fid && target.map(|t| t == id.1 as usize || target_ancestors.contains(&(id.1 as usize))).unwrap_or(false)
+                };
+                if ids.iter().any(is_target) {
+                    continue;
+                }
+                let any: Vec<(String, String)> = ids.iter().map(|id| (index.file(*id).path.clone(), index.sym(*id).qual.clone())).collect();
+                if !any.iter().any(|k| modified.contains(k)) {
+                    used.push(Use { any });
                 }
             }
         }
@@ -284,6 +317,11 @@ pub fn collect(root: &Path, opts: &Options, config: &Config) -> Result<Vec<Case>
             target: target_qual,
             modified,
             used,
+            unresolved: {
+                let mut v: Vec<String> = unresolved.into_iter().collect();
+                v.sort();
+                v
+            },
             position: pos + 1,
             subject: history.subjects[pos].clone(),
             decoy: String::new(),
@@ -298,10 +336,9 @@ pub fn collect(root: &Path, opts: &Options, config: &Config) -> Result<Vec<Case>
     Ok(cases)
 }
 
-/// What a method showed: (file, qual) → mode, plus visible names.
+/// What a method showed: (file, qual) → mode.
 struct Shown {
     syms: HashMap<(String, String), Mode>,
-    names: HashSet<String>,
     tokens: u32,
     ms: f64,
     coverage: Option<f64>,
@@ -319,7 +356,7 @@ fn score_case(case: &Case, shown: &Shown) -> (usize, usize, usize, usize) {
         }
     }
     for u in &case.used {
-        if shown.names.contains(u) {
+        if u.any.iter().any(|k| shown.syms.contains_key(k)) {
             covered += 1;
         }
     }
@@ -339,12 +376,10 @@ fn run_task(case: &Case, budget: u32, learned: Option<bool>, task: Option<&str>)
     let ctx = context::build(&case.ws, &req).ok()?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let mut syms = HashMap::new();
-    let mut names = HashSet::new();
     for i in &ctx.included {
         syms.insert((i.file.clone(), i.symbol.clone()), i.mode);
-        names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
     }
-    Some(Shown { syms, names, tokens: ctx.tokens, ms, coverage: ctx.coverage })
+    Some(Shown { syms, tokens: ctx.tokens, ms, coverage: ctx.coverage })
 }
 
 /// Baseline: raw text of the target file, centered on the cursor, until the budget.
@@ -374,15 +409,13 @@ fn run_window(case: &Case, budget: u32) -> Option<Shown> {
         }
     }
     let mut syms = HashMap::new();
-    let mut names = HashSet::new();
     for s in &ws.index.files[fid as usize].symbols {
         if s.start_row >= a && s.start_row <= b {
             let mode = if s.end_row <= b { Mode::Full } else { Mode::Window };
             syms.insert((case.file.clone(), s.qual.clone()), mode);
-            names.insert(s.name.clone());
         }
     }
-    Some(Shown { syms, names, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0, coverage: None })
+    Some(Shown { syms, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0, coverage: None })
 }
 
 /// Baseline: skeletons of the target file and its directory siblings until the budget.
@@ -394,7 +427,6 @@ fn run_skeleton(case: &Case, budget: u32) -> Option<Shown> {
     order.sort_by_key(|f| (f.path != case.file, f.path.clone()));
     let mut used = 0;
     let mut syms = HashMap::new();
-    let mut names = HashSet::new();
     for f in order {
         let sk = context::skeleton(ws, &f.path).ok()?;
         let cost = ws.tok.count(&sk);
@@ -405,10 +437,9 @@ fn run_skeleton(case: &Case, budget: u32) -> Option<Shown> {
         for s in &f.symbols {
             let mode = if s.kind == SymKind::Function && s.hide.is_some() { Mode::Signature } else { Mode::Full };
             syms.insert((f.path.clone(), s.qual.clone()), mode);
-            names.insert(s.name.clone());
         }
     }
-    Some(Shown { syms, names, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0, coverage: None })
+    Some(Shown { syms, tokens: used, ms: t.elapsed().as_secs_f64() * 1000.0, coverage: None })
 }
 
 /// (covered, needs, edits shown full, edits, tokens, ms, predicted coverage)
@@ -473,6 +504,8 @@ pub fn run(root: &Path, opts: &Options, config: &Config) -> Result<Report> {
         repo: root.display().to_string(),
         cases: cases.len(),
         needs: cases.iter().map(|c| c.modified.len() + c.used.len()).sum(),
+        used: cases.iter().map(|c| c.used.len()).sum(),
+        unresolved: cases.iter().map(|c| c.unresolved.len()).sum(),
         scores,
     })
 }
@@ -628,22 +661,21 @@ pub fn samples(case: &Case) -> (Vec<Sample>, usize) {
     let Ok(prep) = context::prepare(&case.ws, &req) else { return (Vec::new(), 0) };
     let ix = &case.ws.index;
     let modified: HashSet<(String, String)> = case.modified.iter().cloned().collect();
-    let used: HashSet<&str> = case.used.iter().map(String::as_str).collect();
+    let used: HashMap<&(String, String), usize> =
+        case.used.iter().enumerate().flat_map(|(i, u)| u.any.iter().map(move |k| (k, i))).collect();
     let mut hit_mod: HashSet<(String, String)> = HashSet::new();
-    let mut hit_used: HashSet<String> = HashSet::new();
+    let mut hit_used: HashSet<usize> = HashSet::new();
     let mut out = Vec::with_capacity(prep.scored.len());
     for (i, &(id, _)) in prep.scored.iter().enumerate() {
         let s = ix.sym(id);
         let key = (ix.file(id).path.clone(), s.qual.clone());
         let edit = modified.contains(&key);
-        let by_name = used.contains(s.name.as_str());
+        let use_of = used.get(&key).copied();
         if edit {
             hit_mod.insert(key);
         }
-        if by_name {
-            hit_used.insert(s.name.clone());
-        }
-        out.push(Sample { x: prep.features[i], need: edit || by_name, edit });
+        hit_used.extend(use_of);
+        out.push(Sample { x: prep.features[i], need: edit || use_of.is_some(), edit });
     }
     let outside = (case.modified.len() - hit_mod.len()) + (case.used.len() - hit_used.len());
     (out, outside)
@@ -780,7 +812,7 @@ pub fn sessions(cases: &[Case], budget: u32) -> SessionScore {
             let mut tokens = 0;
             for (k, delta) in [false, true].into_iter().enumerate() {
                 let mut seen: HashMap<(String, String), u64> = HashMap::new();
-                let mut shown = Shown { syms: HashMap::new(), names: HashSet::new(), tokens: 0, ms: 0.0, coverage: None };
+                let mut shown = Shown { syms: HashMap::new(), tokens: 0, ms: 0.0, coverage: None };
                 for &line in &c.visits {
                     let mut req = Request::new(c.file.clone(), line, budget);
                     req.history_from = c.position;
@@ -797,7 +829,6 @@ pub fn sessions(cases: &[Case], budget: u32) -> SessionScore {
                         if i.mode == Mode::Full {
                             *e = Mode::Full;
                         }
-                        shown.names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
                     }
                 }
                 let (cov, nd, _, _) = score_case(c, &shown);
@@ -965,11 +996,10 @@ pub fn compression(root: &Path, cases: &mut [Case], budget: u32) -> CompressionR
                 let mut req = Request::new(c.file.clone(), c.line, budget);
                 req.history_from = c.position;
                 let ctx = context::build(&c.ws, &req).ok()?;
-                let mut shown = Shown { syms: HashMap::new(), names: HashSet::new(), tokens: ctx.tokens, ms: 0.0, coverage: None };
+                let mut shown = Shown { syms: HashMap::new(), tokens: ctx.tokens, ms: 0.0, coverage: None };
                 let mut files: HashSet<&str> = HashSet::new();
                 for i in &ctx.included {
                     shown.syms.insert((i.file.clone(), i.symbol.clone()), i.mode);
-                    shown.names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
                     files.insert(i.file.as_str());
                 }
                 files.insert(c.file.as_str());
@@ -1020,16 +1050,13 @@ pub struct PagerReport {
 
 fn shown_from(ctx: &context::Context, extra: &[(String, String)]) -> Shown {
     let mut syms = HashMap::new();
-    let mut names = HashSet::new();
     for i in &ctx.included {
         syms.insert((i.file.clone(), i.symbol.clone()), i.mode);
-        names.insert(i.symbol.rsplit('.').next().unwrap_or(&i.symbol).to_string());
     }
     for (f, q) in extra {
         syms.insert((f.clone(), q.clone()), Mode::Full);
-        names.insert(q.rsplit('.').next().unwrap_or(q).to_string());
     }
-    Shown { syms, names, tokens: ctx.tokens, ms: 0.0, coverage: None }
+    Shown { syms, tokens: ctx.tokens, ms: 0.0, coverage: None }
 }
 
 /// (method, covered, needs, edits shown full, edits, tokens)
@@ -1051,14 +1078,15 @@ pub fn pager(cases: &[Case], base_budget: u32, toc_budget: u32, packed: &[u32]) 
                 out.push((name, cov, need, ef, en, p.tokens + cost));
             };
             push("pointer, no expansion".into(), Vec::new(), 0);
-            let used: HashSet<&str> = c.used.iter().map(String::as_str).collect();
+            let used: HashMap<&(String, String), usize> =
+                c.used.iter().enumerate().flat_map(|(i, u)| u.any.iter().map(move |k| (k, i))).collect();
             let modified: HashSet<(&str, &str)> = c.modified.iter().map(|(f, q)| (f.as_str(), q.as_str())).collect();
             let mut want = Vec::new();
             let mut cost = 0;
-            let mut got_name: HashSet<&str> = HashSet::new();
+            let mut got: HashSet<usize> = HashSet::new();
             for e in &p.toc {
-                let leaf = e.symbol.rsplit('.').next().unwrap_or(&e.symbol);
-                let needed = modified.contains(&(e.file.as_str(), e.symbol.as_str())) || (used.contains(leaf) && got_name.insert(leaf));
+                let use_of = used.get(&(e.file.clone(), e.symbol.clone()));
+                let needed = modified.contains(&(e.file.as_str(), e.symbol.as_str())) || use_of.map(|u| got.insert(*u)).unwrap_or(false);
                 if needed {
                     want.push((e.file.clone(), e.symbol.clone()));
                     cost += e.tokens + 8; // handle in the request + file header in the reply
