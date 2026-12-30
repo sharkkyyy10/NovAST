@@ -167,6 +167,27 @@ and a table of contents of other definitions in the repository. Each entry is a 
 Decide which definitions you must read or change to do the work. Ask only for those: every request costs its tokens, and you may spend at most 3000 in total. \
 Put the most important first. Answer with JSON: {\"expand\": [\"path/to/file::Definition.name\", ...]}. Use names exactly as listed. If nothing more is needed, answer {\"expand\": []}.";
 
+/// Give way to other programs on the GPU: unload our model and wait until they are gone.
+fn wait_for_gpu(model: &str) {
+    let busy = || {
+        std::process::Command::new("nvidia-smi")
+            .args(["--query-compute-apps=process_name", "--format=csv,noheader"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| !l.trim().is_empty() && !l.contains("ollama")))
+            .unwrap_or(false)
+    };
+    if !busy() {
+        return;
+    }
+    let _ = ureq::post("http://127.0.0.1:11434/api/generate").send_json(json!({"model": model, "keep_alive": 0}));
+    // A full quiet minute, so a gap between two stages of someone's queue is not taken.
+    let mut quiet = 0;
+    while quiet < 4 {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        quiet = if busy() { 0 } else { quiet + 1 };
+    }
+}
+
 /// One reply: `text`, token counts, seconds, turns. Cached by everything that determines it.
 fn ask(model: &str, task: &str, context: &str, cache: &Path) -> Result<Value> {
     let user = format!("# Issue\n{task}\n\n# Code\n{context}\n\nWhich definitions do you need?");
@@ -181,6 +202,13 @@ fn ask(model: &str, task: &str, context: &str, cache: &Path) -> Result<Value> {
     } else {
         json!({"model": model, "prompt": format!("Do not use any tools. Do not look anything up. Answer from this message alone, with the JSON only.\n\n{SYSTEM}\n\n{user}")})
     };
+    let mut body = body;
+    if name.contains("qwen3.5") {
+        // Part of the model on the GPU, so other jobs on it keep their memory.
+        body["think"] = json!(false);
+        body["options"]["num_gpu"] = json!(14);
+        body["options"]["num_ctx"] = json!(8192);
+    }
     let mut h = std::hash::DefaultHasher::new();
     body.to_string().hash(&mut h);
     let f = cache.join(format!("{:016x}.json", h.finish()));
@@ -188,6 +216,7 @@ fn ask(model: &str, task: &str, context: &str, cache: &Path) -> Result<Value> {
         Ok(t) => serde_json::from_str(&t)?,
         Err(_) => {
             let v: Value = if host == "ollama" {
+                wait_for_gpu(name);
                 ureq::post("http://127.0.0.1:11434/api/chat")
                     .timeout(std::time::Duration::from_secs(300))
                     .send_json(&body)
@@ -347,6 +376,29 @@ fn main() -> Result<()> {
         let t = &tasks[&c.commit];
         format!("{}\n\n{}", t["title"].as_str().unwrap_or(""), t["body"].as_str().unwrap_or(""))
     };
+    // `list:task` / `list:plain`: no model, only what an ideal agent could reach.
+    if let Some(kind) = model.strip_prefix("list:") {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+        let rows: Vec<Result<Value>> = cases
+            .par_iter()
+            .map(|c| {
+                let mut req = Request::new(c.file.clone(), c.line, BASE);
+                req.history_from = c.position;
+                req.task = (kind == "task").then(|| task(c));
+                let mut v = json!({"commit": c.commit, "date": tasks[&c.commit]["date"], "repo": repo});
+                for toc in [1000, 2500] {
+                    let p = context::pointer(&c.ws, &req, toc)?;
+                    let listed: Vec<Key> = p.toc.iter().map(|e| (e.file.clone(), e.symbol.clone())).collect();
+                    v[format!("toc{toc}")] = json!({"base": score(c, &shown(Some(&p.base), &[])), "ideal": score(c, &shown(Some(&p.base), &listed)), "tokens": p.tokens});
+                }
+                Ok(v)
+            })
+            .collect();
+        for v in rows {
+            writeln!(w, "{}", v?)?;
+        }
+        return Ok(());
+    }
     let point = |c: &Case, toc: u32| {
         let mut req = Request::new(c.file.clone(), c.line, BASE);
         req.history_from = c.position;
@@ -366,7 +418,7 @@ fn main() -> Result<()> {
     let n = cases.len();
     let ranked: Vec<Vec<Def>> = cases.par_iter().map(|c| bm25(c, &task(c))).collect();
     // Fetch replies a few at a time; the loop below then reads them from the cache.
-    let control = |i: usize| i % 4 == 0 && !model.starts_with("ollama");
+    let control = |i: usize| i % 4 == 0 && !model.contains("qwen2.5");
     let pool = rayon::ThreadPoolBuilder::new().num_threads(if model.starts_with("ollama") { 1 } else { 4 }).build()?;
     let failed: Vec<String> = pool.install(|| {
         (0..n)

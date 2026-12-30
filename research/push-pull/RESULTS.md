@@ -42,6 +42,18 @@ It ties the cursor window on edit-recall and doubles its recall.
 **The list is now the bottleneck.** Of 1,169 modified definitions, 371 were in the base, 436 were not on the list, and 362 were:
 Gemini chose 207 of those 362 (57%).
 
+## Can the list be better?
+
+What an ideal agent could reach with a 1,000-token base, on 193 commits, no model involved (`results/list-*`):
+
+| Recall / edit-recall | List 1,000 tokens | List 2,500 tokens |
+|:--|--:|--:|
+| Ranked without the issue | 55.5% / 34.8% | 67.1% / 45.1% |
+| Ranked with the issue text (`--task`) | 57.1% / 35.9% | 69.8% / 47.7% |
+
+The issue text helps a little (recall +1.6, +0.9 to +2.4; and +2.7, +1.4 to +4.2). Length helps far more: 1,500 more tokens
+of list add 12 points. Whether a model still chooses well from the longer list has only been tested on the 7B model.
+
 ## Limits
 
 - Two repositories, so no resampling by repository. One strong model, one run, one round of requests.

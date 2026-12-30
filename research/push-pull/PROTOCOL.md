@@ -88,3 +88,13 @@ are left out for every method: they add 0 of 0 to the primary measure. The wrong
 commit. So recall against push is measured on commits with a reachable need only.
 
 The 7B model gets no wrong-issue control this time: the GPU was busy, and the first two runs already tested it.
+
+## Third run, written before it started
+
+**A local model on Gemini's job.** `qwen3.5-9b-abliterated` (Q4_K_M, Ollama, thinking off, temperature 0), a community
+build with refusals removed. Same 140 commits, same list, same wrong-issue control on every fourth commit. Same primary
+measure. It is a third model, not a stand-in for Gemini: results are reported separately. Its training cutoff is not
+known to us, so the date split says nothing about memory here.
+
+**Issue text in the list.** Without any model: does ranking with the issue text (`--task`) raise what an ideal agent could
+reach at the same base and list size? Measured on all commits kept, as covered needs over all needs.
