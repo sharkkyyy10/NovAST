@@ -98,3 +98,57 @@ known to us, so the date split says nothing about memory here.
 
 **Issue text in the list.** Without any model: does ranking with the issue text (`--task`) raise what an ideal agent could
 reach at the same base and list size? Measured on all commits kept, as covered needs over all needs.
+
+## Fourth run: do the changes work? Written before any call for it
+
+Choosing the right definitions is only worth something if the change that follows is better.
+
+**Commits.** Of the 140 commits with a reachable need, those whose own tests show the change: the commit touches source and
+test files, and with its tests put on the tree before it, at least one test fails (twice) that passes (twice) once its
+source is added (`validate.py`). scrapy: `tests/`; fzf: `_test.go` files (its Ruby tests need a terminal). Commits whose test diff is
+over 24,000 characters are left out.
+
+**Task.** The issue text, plus the commit's test diff with the request to make those tests pass. Without the tests the
+names they expect could only be guessed. Every context gets the same task.
+
+**Contexts, equal tokens.** All start at the same cursor.
+- *Pull:* 1,000-token base, table of contents, and what Gemini asked for in the second round (its recorded choices, no new call).
+- *Push:* NovAST packed context with the token count of the pull context.
+- *Ranker:* as pull, but the learned ranker spends the tokens.
+
+**Writer.** `gemini-helium-high` through `agy`, no tools, a fresh conversation each time, answering in NovAST's edit format. If the
+edits do not apply, it is shown the error once and may answer again. Edits to the commit's test files are ignored: the commit's
+versions are put back before testing.
+
+**Primary measure.** Solved: every failing test passes and none that passed (twice) before and after the real change breaks. Tests run
+offline in a sandbox; if any wanted test fails they are all run once more, and a test counts as passed if it passed either time (the machine is
+shared, so a slow moment must not decide). Compared: pull minus push, paired by commit, 95% interval from 10,000 resamples within repository,
+and an exact McNemar test.
+
+**Reading it.** Interval wholly above zero: pull gives more working changes. Wholly below: push does. Otherwise: no difference shown,
+with the interval saying how large a difference could be hidden. Pull minus ranker is secondary: does choosing better matter?
+
+**Known limits.** One writer, one answer per context, two repositories. A few dozen commits can only show large differences.
+The cursor comes from the real change, and both contexts profit from it.
+
+**Found while the run was under way (31 December), before comparing the contexts.** Of the 140 commits, 85 passed the check above, and 79 are left after
+the size limit. 36 have no source or no test file and 19 were recorded as having no test that goes from failing to passing. For 7 of those 19, all
+scrapy, the parallel test runner (`pytest-xdist`) had crashed, so they were left out by the tool and not by the rule. The sample is
+unchanged for now. A crash of the same kind in a scored run would count as unsolved, so those logs will be checked before the result is read.
+
+## Fifth run: is it only Gemini Helium at high effort? Written before any call for it
+
+The selection test of the second round, same 140 commits, list, measure and rule, with:
+- `gemini-helium-low`: the same model thinking less. If its lead over the ranker is much smaller, thinking matters.
+- `gemini-4-hydrogen-high`: a second strong model.
+No wrong-issue control, to save quota. Go for a model if model minus ranker is wholly above zero.
+
+**Added before any call to it: a model from another company.** `devstral-small-2:24b` (Mistral, open weights, published December 2025),
+run locally through Ollama at its default quantisation, temperature 0. Same 140 commits, list, measure and rule, no wrong-issue control. Commits dated
+January 2026 or later are newer than its weights, so for those memory is ruled out; that split is reported. It is a mid-sized model:
+a stop would not show that pull needs Gemini, only that this model is not enough.
+
+**Added later, on 31 December 2026, after the Gemini Helium low result was known and before any call to it: a small model from a fourth company.**
+`llama3.1:8b` (Meta, open weights), run locally in the same way with a 12,288-token window. Its training data ends in December 2023, so every
+commit it is tested on after that date is new to it. Expected result: a stop, like the two other small local models. It is here to show whether small
+models fail in general or only the two Qwen models do, and it does not count towards the claim that pull works.

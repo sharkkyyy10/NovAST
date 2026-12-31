@@ -209,6 +209,9 @@ fn ask(model: &str, task: &str, context: &str, cache: &Path) -> Result<Value> {
         body["options"]["num_gpu"] = json!(14);
         body["options"]["num_ctx"] = json!(8192);
     }
+    if name.contains("devstral") {
+        body["options"]["num_ctx"] = json!(8192);
+    }
     let mut h = std::hash::DefaultHasher::new();
     body.to_string().hash(&mut h);
     let f = cache.join(format!("{:016x}.json", h.finish()));
@@ -218,7 +221,7 @@ fn ask(model: &str, task: &str, context: &str, cache: &Path) -> Result<Value> {
             let v: Value = if host == "ollama" {
                 wait_for_gpu(name);
                 ureq::post("http://127.0.0.1:11434/api/chat")
-                    .timeout(std::time::Duration::from_secs(300))
+                    .timeout(std::time::Duration::from_secs(1200))
                     .send_json(&body)
                     .context("ollama")?
                     .into_json()?
@@ -404,6 +407,51 @@ fn main() -> Result<()> {
         req.history_from = c.position;
         context::pointer(&c.ws, &req, toc)
     };
+    // `solve:<records.jsonl>`: no model. Write out the contexts to be tested, from the choices already on record.
+    if let Some(records) = model.strip_prefix("solve:") {
+        let mut replies: HashMap<String, Value> = HashMap::new();
+        for l in std::fs::read_to_string(records)?.lines() {
+            let v: Value = serde_json::from_str(l)?;
+            if v["method"] == "model" {
+                replies.insert(v["commit"].as_str().unwrap_or("").to_string(), json!({"text": v["reply"]}));
+            }
+        }
+        cases.retain(|c| replies.contains_key(&c.commit));
+        let rows: Vec<Result<Value>> = cases
+            .par_iter()
+            .map(|c| {
+                let p = point(c, TOCS[0])?;
+                let count = |t: &str| c.ws.tok.count(t);
+                let with = |items: &[Key]| {
+                    // A class already brings its members.
+                    let top: Vec<String> = items
+                        .iter()
+                        .filter(|k| !items.iter().any(|o| o.0 == k.0 && k.1.starts_with(&format!("{}.", o.1))))
+                        .map(|k| format!("{}::{}", k.0, k.1))
+                        .collect();
+                    format!("{}\n{}", p.text, context::expand(&c.ws, &top).0)
+                };
+                let asked = serve(&replies[&c.commit], c, &p);
+                let mut learned: Vec<&TocEntry> = p.toc.iter().collect();
+                learned.sort_by(|x, y| y.p_need.total_cmp(&x.p_need));
+                let by_ranker = toc_fill(&learned, asked.pick.tokens, usize::MAX);
+                let (pull, ranker) = (with(&asked.pick.items), with(&by_ranker.items));
+                let mut q = Request::new(c.file.clone(), c.line, count(&pull));
+                q.history_from = c.position;
+                let push = context::build(&c.ws, &q)?.text;
+                let arms: serde_json::Map<String, Value> = [("pull", pull), ("push", push), ("ranker", ranker)]
+                    .into_iter()
+                    .map(|(k, t)| (k.into(), json!({"tokens": count(&t), "text": t})))
+                    .collect();
+                Ok(json!({"commit": c.commit, "repo": repo, "file": c.file, "line": c.line, "task": task(c), "arms": arms}))
+            })
+            .collect();
+        let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+        for v in rows {
+            writeln!(w, "{}", v?)?;
+        }
+        return Ok(());
+    }
     // Where nothing needed is on the list there is no choice to judge.
     cases.retain(|c| {
         point(c, TOCS[0])
@@ -418,7 +466,7 @@ fn main() -> Result<()> {
     let n = cases.len();
     let ranked: Vec<Vec<Def>> = cases.par_iter().map(|c| bm25(c, &task(c))).collect();
     // Fetch replies a few at a time; the loop below then reads them from the cache.
-    let control = |i: usize| i.is_multiple_of(4) && !model.contains("qwen2.5");
+    let control = |i: usize| i.is_multiple_of(4) && (model.contains("helium-high") || model.contains("qwen3.5"));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(if model.starts_with("ollama") { 1 } else { 4 }).build()?;
     let failed: Vec<String> = pool.install(|| {
         (0..n)
