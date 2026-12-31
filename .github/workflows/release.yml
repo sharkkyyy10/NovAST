@@ -2,6 +2,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Add missing files to a release that already exists: gh workflow run release.yml -f tag=v2.4.0
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build
+        required: true
 
 permissions:
   contents: write
@@ -15,19 +21,26 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-13, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p novast
+      - name: Run it once
+        shell: bash
+        run: target/${{ matrix.target }}/release/novast --version
       - name: Package
         shell: bash
         run: |
-          name=novast-${GITHUB_REF_NAME}-${{ matrix.target }}
+          name=novast-${TAG}-${{ matrix.target }}
           mkdir "$name"
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp target/${{ matrix.target }}/release/novast.exe "$name/"
@@ -43,5 +56,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes || true
-          gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes || true
+          # Published files are never replaced: people may already have checked their hashes.
+          if gh release view "$TAG" --json assets -q '.assets[].name' | grep -qxF "$ASSET"; then
+            echo "$ASSET is already published"
+          else
+            gh release upload "$TAG" "$ASSET"
+          fi
