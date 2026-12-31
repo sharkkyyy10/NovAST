@@ -82,8 +82,11 @@ of list add 12 points. Whether a model still chooses well from the longer list h
 
 ## Limits
 
-- The list is not fully repeatable: in the 9B run, one commit of 140 (`198e19995`) got a different prompt the second time it was built,
-  and the model was asked again. Its score uses the reply to the list it was scored on. The cause is not yet found.
+- The list was not fully repeatable in these runs. Totals were added up in hash-map order, so scores moved in the last digit and near-ties
+  could swap. Built 20 times, the list changed for 2 of 193 commits (`198e19995`, `5b7604d3a`, both scrapy). In the 9B run the model
+  was asked again for the first. Each score uses the reply to the list it was scored on, so the figures stand. Fixed since: 20 builds
+  of every commit now agree to the last bit (`cargo run --release --bin repeat -- <repo> data/commits.txt 520 20`). A rerun may
+  list those two commits in a slightly different order from the recorded one.
 - Two repositories, so no resampling by repository. One strong model, one run per model, one round of requests.
 - The learned and graph rankers never see the issue. BM25 does. A task-aware ranker (`--task`) was not compared.
 - Context tokens leave out the cost of deciding: Gemini wrote 4,871 tokens per commit, mostly thinking, in 15.8 seconds.

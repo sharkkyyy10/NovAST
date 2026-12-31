@@ -9,7 +9,7 @@
 use crate::git::History;
 use crate::index::{Index, SymId};
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Words that say nothing about location in a commit subject or request.
 const STOP: &[&str] = &[
@@ -160,11 +160,11 @@ pub fn by_words(ix: &Index, task: &str, limit: usize) -> Vec<(SymId, f64)> {
 }
 
 /// Files changed by past commits with a similar subject, weighted by similarity.
-/// Only commits at positions `>= from` are consulted.
-pub fn by_memory(history: &History, task: &str, from: usize) -> HashMap<String, f64> {
+/// Only commits at positions `>= from` are consulted. Ordered, because callers sum it.
+pub fn by_memory(history: &History, task: &str, from: usize) -> BTreeMap<String, f64> {
     let q = keywords(task);
     if q.is_empty() {
-        return HashMap::new();
+        return BTreeMap::new();
     }
     let docs = history.keywords();
     let docs = docs.get(from..).unwrap_or(&[]);
@@ -179,7 +179,7 @@ pub fn by_memory(history: &History, task: &str, from: usize) -> HashMap<String, 
     // nothing: real requests are wordier than commit subjects.
     let qn = norm(&q);
     if qn <= 0.0 {
-        return HashMap::new();
+        return BTreeMap::new();
     }
     let mut near: Vec<(f64, usize)> = docs
         .iter()
@@ -191,7 +191,7 @@ pub fn by_memory(history: &History, task: &str, from: usize) -> HashMap<String, 
         })
         .collect();
     near.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
-    let mut out: HashMap<String, f64> = HashMap::new();
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
     for (s, i) in near.into_iter().take(15) {
         let files = &history.commits[from + i].1;
         if files.len() > crate::git::MAX_FILES_PER_COMMIT {

@@ -418,7 +418,7 @@ fn main() -> Result<()> {
     let n = cases.len();
     let ranked: Vec<Vec<Def>> = cases.par_iter().map(|c| bm25(c, &task(c))).collect();
     // Fetch replies a few at a time; the loop below then reads them from the cache.
-    let control = |i: usize| i % 4 == 0 && !model.contains("qwen2.5");
+    let control = |i: usize| i.is_multiple_of(4) && !model.contains("qwen2.5");
     let pool = rayon::ThreadPoolBuilder::new().num_threads(if model.starts_with("ollama") { 1 } else { 4 }).build()?;
     let failed: Vec<String> = pool.install(|| {
         (0..n)

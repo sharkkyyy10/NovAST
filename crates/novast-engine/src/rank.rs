@@ -1,24 +1,28 @@
 //! Relevance ranking: personalized PageRank over the symbol reference graph,
 //! seeded at the target and blended with git co-change.
+//!
+//! Anything summed here is held in a `BTreeMap`. Floating-point sums depend on the order of
+//! their terms, and a `HashMap` has a new order each time: scores moved in the last digit and
+//! near-ties swapped places, so the same request could give two different lists.
 
 use crate::config::Rank;
 use crate::index::{Index, SymId};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub struct Seeds {
     pub target: Option<SymId>,
     /// Names referenced at the cursor when it is not inside any symbol.
     pub loose_refs: Vec<String>,
     pub file: u32,
-    pub cochange: HashMap<String, f64>,
+    pub cochange: BTreeMap<String, f64>,
     /// Definitions the task's words point at.
     pub task: Vec<(SymId, f64)>,
     /// Files changed by similar past commits.
-    pub memory: HashMap<String, f64>,
+    pub memory: BTreeMap<String, f64>,
 }
 
 /// Spread `share` over files in proportion to their score, evenly inside each file.
-fn spread_files(ix: &Index, m: &mut HashMap<SymId, f64>, files: &HashMap<String, f64>, share: f64) {
+fn spread_files(ix: &Index, m: &mut BTreeMap<SymId, f64>, files: &BTreeMap<String, f64>, share: f64) {
     let known: Vec<(u32, f64)> = files.iter().filter_map(|(p, s)| ix.by_path.get(p).map(|&f| (f, *s))).collect();
     let total: f64 = known.iter().map(|x| x.1).sum();
     if total <= 0.0 {
@@ -83,8 +87,8 @@ fn out_edges(ix: &Index, id: SymId, w: &Rank, out: &mut Vec<(SymId, f64)>) {
 /// Personalized PageRank restricted to the neighborhood reachable from the seeds.
 pub fn personalized(ix: &Index, seeds: &Seeds, w: &Rank) -> HashMap<SymId, f64> {
     // Restart distribution.
-    let mut restart: HashMap<SymId, f64> = HashMap::new();
-    let add = |m: &mut HashMap<SymId, f64>, id: SymId, v: f64| *m.entry(id).or_default() += v;
+    let mut restart: BTreeMap<SymId, f64> = BTreeMap::new();
+    let add = |m: &mut BTreeMap<SymId, f64>, id: SymId, v: f64| *m.entry(id).or_default() += v;
     let file_syms: Vec<SymId> = (0..ix.files[seeds.file as usize].symbols.len()).map(|i| (seeds.file, i as u32)).collect();
     let mut core = 1.0 - w.file_share - w.cochange_share;
     match seeds.target {
@@ -150,9 +154,7 @@ pub fn personalized(ix: &Index, seeds: &Seeds, w: &Rank) -> HashMap<SymId, f64> 
     let mut ids: Vec<SymId> = Vec::new();
     let mut pos: HashMap<SymId, usize> = HashMap::new();
     let mut q: VecDeque<(SymId, u32)> = VecDeque::new();
-    let mut seed_list: Vec<SymId> = restart.keys().copied().collect();
-    seed_list.sort();
-    for s in seed_list {
+    for &s in restart.keys() {
         pos.insert(s, ids.len());
         ids.push(s);
         q.push_back((s, 0));

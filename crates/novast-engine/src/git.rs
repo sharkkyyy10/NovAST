@@ -1,7 +1,7 @@
 //! Thin wrappers over the `git` binary: co-change history and snapshots of past trees.
 
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,8 +76,8 @@ impl History {
     }
 
     /// Normalized co-change score of every file against `file`, using only commits
-    /// at positions `>= from` (older than a given point in history).
-    pub fn cochange(&self, file: &str, from: usize) -> HashMap<String, f64> {
+    /// at positions `>= from` (older than a given point in history). Ordered, because callers sum it.
+    pub fn cochange(&self, file: &str, from: usize) -> BTreeMap<String, f64> {
         let mut together: HashMap<&str, f64> = HashMap::new();
         let mut changes: HashMap<&str, f64> = HashMap::new();
         let mut target_changes = 0.0;
