@@ -1,0 +1,53 @@
+commits 140 Counter({'scrapy/scrapy': 81, 'junegunn/fzf': 59}) after cutoff 111  needs 2164 reachable 603 of them modified 362
+multi-turn or invalid replies: 0
+
+selection recall %          all  after  before  modified   spent
+ideal                     100.0  100.0  100.0    100.0     2862
+model                      19.2   19.9   17.4     23.8     1672
+learned                    18.4   17.2   21.7     20.2     1667
+graph                      20.6   20.4   21.1     18.8     1668
+bm25                       18.6   23.3    5.6     19.1     1668
+random                     13.5   14.0   12.3     11.7     1667
+learned, same count        15.8   13.6   21.7     19.9     4556
+graph, same count          15.3   12.9   21.7     18.0     3225
+bm25, same count           18.2   20.6   11.8     21.3     3604
+model − learned  all           n=140   +0.8 [-4.7, +6.3]
+model − graph    all           n=140   -1.3 [-7.4, +4.5]
+model − bm25     all           n=140   +0.7 [-4.7, +6.1]
+model − random   all           n=140   +5.7 [+1.5, +10.0]
+model − learned  after cutoff  n=111   +2.7 [-2.6, +8.1]
+model − graph    after cutoff  n=111   -0.5 [-6.6, +5.6]
+model − bm25     after cutoff  n=111   -3.4 [-9.5, +2.4]
+model − random   after cutoff  n=111   +5.9 [+1.2, +10.7]
+model − learned  before        n= 29   -4.3 [-21.3, +9.8]
+model − graph    before        n= 29   -3.7 [-20.6, +10.4]
+model − bm25     before        n= 29  +11.8 [+0.7, +21.9]
+model − random   before        n= 29   +5.1 [-5.1, +14.5]
+model − learned  scrapy        n= 81   +2.3 [-3.6, +8.5]
+model − graph    scrapy        n= 81   -1.0 [-8.0, +5.9]
+model − bm25     scrapy        n= 81   -9.6 [-17.2, -2.7]
+model − random   scrapy        n= 81   +4.3 [-1.3, +10.2]
+model − learned  fzf           n= 59   -0.7 [-10.2, +8.1]
+model − graph    fzf           n= 59   -1.7 [-11.7, +7.5]
+model − bm25     fzf           n= 59  +10.9 [+3.8, +17.7]
+model − random   fzf           n= 59   +7.2 [+0.8, +13.3]
+modified only:  +3.6 [-4.4, +11.9]
+wrong issue, n = 36 right 21.2 wrong 8.3 ranker 19.7   right − wrong +12.9 [+2.2, +24.3]
+
+total recall / edit-recall @ tokens
+ideal                   56.5 /  36.3 @  4826
+model                   34.9 /  21.4 @  3635
+learned                 33.8 /  11.5 @  3631
+push, packed            51.6 /  16.9 @  3551
+push, window            18.7 /  24.6 @  2992
+push, base + bm25       32.1 /  10.4 @  3631
+push, base + random     29.1 /   5.9 @  3631
+  model − push, packed  recall       -16.7 [-19.1, -14.4]   after cutoff -14.6 [-17.1, -12.1]
+  model − push, window  recall       +16.2 [+12.5, +20.3]   after cutoff +17.0 [+12.7, +21.6]
+  model − push, packed  edit-recall   +4.4 [-0.1, +8.8]   after cutoff  +6.5 [+0.8, +11.7]
+  model − push, window  edit-recall   -3.3 [-8.1, +1.6]   after cutoff  -5.4 [-11.4, +0.5]
+requests {'served': 742, 'unlisted': 245, 'already': 99, 'over_cap': 345, 'unknown': 251, 'empty': 11}
+input 2760 output 135 tokens, 22.0 s
+modified definitions: {'not listed': 436, 'in the base': 371, 'listed, chosen': 86, 'listed, not chosen': 276}
+
+DECISION: STOP

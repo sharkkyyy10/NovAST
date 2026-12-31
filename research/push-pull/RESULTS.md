@@ -1,7 +1,8 @@
 # Push or pull: pilot results, 30 December 2026
 
 **Outcome: go, with a strong model.** Given the same table of contents and the same tokens, Gemini Helium chose
-almost twice as many of the needed definitions as the learned ranker. A 7B model chose no better than random.
+almost twice as many of the needed definitions as the learned ranker. A 7B model chose no better than random, and a 9B model
+beat random but not the ranker.
 Rules and every change to them are in [PROTOCOL.md](PROTOCOL.md).
 
 ## Second round (fixed measure, retrained ranker)
@@ -42,6 +43,31 @@ It ties the cursor window on edit-recall and doubles its recall.
 **The list is now the bottleneck.** Of 1,169 modified definitions, 371 were in the base, 436 were not on the list, and 362 were:
 Gemini chose 207 of those 362 (57%).
 
+## Third run: a local 9B model
+
+`qwen3.5-9b-abliterated` (Q4_K_M, thinking off, run 31 December), a community build with refusals removed. Same 140 commits, list and
+measure. **Stop, for this model:** it beats random and reads the task, but it is not shown to choose better than the free rankers.
+
+| Share of reachable needs chosen | | Model − this chooser |
+|:--|--:|--:|
+| **Model** | **19.2%** | |
+| Learned ranker | 18.4% | **+0.8** (−4.7, +6.3) |
+| Graph rank | 20.6% | −1.3 (−7.4, +4.5) |
+| BM25 on the issue | 18.6% | +0.7 (−4.7, +6.1) |
+| Random | 13.5% | +5.7 (+1.5, +10.0) |
+
+- **Modified definitions only:** +3.6 over the ranker (−4.4, +11.9).
+- **It reads the task.** With another commit's issue (36 commits) its rate falls from 21.2% to 8.3% (+12.9, +2.2 to +24.3).
+- **The two repositories disagree on BM25.** The model is behind it on scrapy (−9.6, −17.2 to −2.7) and ahead on fzf (+10.9, +3.8 to +17.7).
+- **It asks badly.** Of 1,682 requests, 251 named nothing that exists, 245 were real but not on the list, 99 were already in the base
+  and 345 did not fit the cap. Gemini, on the same lists: 0, 0, 0 and 45 of 1,285.
+- **Against push**, at equal tokens: recall −16.7 (−19.1, −14.4) and edit-recall +4.4 (−0.1, +8.8) against the packed context;
+  edit-recall −3.3 (−8.1, +1.6) against the cursor window.
+
+The intervals still allow a difference of about 5 points either way, so this is "no lead found", not "equal". Its training cutoff is
+unknown, so the date split cannot rule memory in or out. Nor can this say whether size, thinking or the changed weights
+separate it from Gemini.
+
 ## Can the list be better?
 
 What an ideal agent could reach with a 1,000-token base, on 193 commits, no model involved (`results/list-*`):
@@ -56,7 +82,9 @@ of list add 12 points. Whether a model still chooses well from the longer list h
 
 ## Limits
 
-- Two repositories, so no resampling by repository. One strong model, one run, one round of requests.
+- The list is not fully repeatable: in the 9B run, one commit of 140 (`198e19995`) got a different prompt the second time it was built,
+  and the model was asked again. Its score uses the reply to the list it was scored on. The cause is not yet found.
+- Two repositories, so no resampling by repository. One strong model, one run per model, one round of requests.
 - The learned and graph rankers never see the issue. BM25 does. A task-aware ranker (`--task`) was not compared.
 - Context tokens leave out the cost of deciding: Gemini wrote 4,871 tokens per commit, mostly thinking, in 15.8 seconds.
   Its 15,777 input tokens include about 13,000 of `agy`'s own instructions.
