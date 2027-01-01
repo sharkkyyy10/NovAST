@@ -133,8 +133,14 @@ The cursor comes from the real change, and both contexts profit from it.
 
 **Found while the run was under way (31 December), before comparing the contexts.** Of the 140 commits, 85 passed the check above, and 79 are left after
 the size limit. 36 have no source or no test file and 19 were recorded as having no test that goes from failing to passing. For 7 of those 19, all
-scrapy, the parallel test runner (`pytest-xdist`) had crashed, so they were left out by the tool and not by the rule. The sample is
-unchanged for now. A crash of the same kind in a scored run would count as unsolved, so those logs will be checked before the result is read.
+scrapy, the parallel test runner (`pytest-xdist`) had crashed, so they were left out by the tool and not by the rule. The cause
+was ours: the test environment lacked `pytest-rerunfailures`, which scrapy's own setup asks for.
+
+**Corrected on 1 January 2027, before comparing the contexts and before any call for the commits concerned.** With the package added, the same
+check passes 5 of the 7 (`48590c105`, `c7ec9ea91`, `d2810adf6`, `dac858475`, `fc9a59c43`); the other two still have no test that goes from
+failing to passing. The five join the sample: 90 commits pass the check, 84 are within the size limit, 252 runs. By then all 158 pull and push
+runs of the first 79 commits were done. Replayed from their saved replies, none had met this crash. Single outcomes had scrolled past in
+the log, but no totals by context had been made. The result is also reported on the original 79.
 
 ## Fifth run: is it only Gemini Helium at high effort? Written before any call for it
 
