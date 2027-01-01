@@ -1,13 +1,11 @@
-# Push or pull: pilot results, 30 December 2026
+# Push or pull: pilot results, 30 December 2026 to 1 January 2027
 
 **Outcome: go, with a strong model.** Given the same table of contents and the same tokens, Gemini Helium chose
-almost twice as many of the needed definitions as the learned ranker, and kept most of that lead when it thought less. None of four
-local models (7B to 24B) beat the ranker.
+almost twice as many of the needed definitions as the learned ranker, and kept most of that lead when it thought less. Gemini Hydrogen
+did as well. None of four local models (7B to 24B) beat the ranker.
 
-**But no gain in working code is shown.** When the same model then wrote the change, it passed the commit's tests 48.8% of the time with the code
+**But no gain in working code is shown.** When Gemini Helium then wrote the change, it passed the commit's tests 48.8% of the time with the code
 it had asked for and 54.8% with NovAST's packed push at about the same tokens: −6.0 points (−15.5, +3.6), 84 commits.
-
-**Still running:** Gemini Hydrogen (fifth run). No result of it is reported here yet.
 
 Rules and every change to them are in [PROTOCOL.md](PROTOCOL.md).
 
@@ -101,15 +99,19 @@ tests pass and nothing that passed before breaks. 84 commits (62 scrapy, 22 fzf)
 
 ## Fifth run: other models
 
-Same 140 commits, list, measure and rule, run 31 December. No wrong-issue control. The ranker's column differs by model because it is
+Same 140 commits, list, measure and rule, run 31 December and 1 January. No wrong-issue control. The ranker's column differs by model because it is
 given what that model spent.
 
 | Share of reachable needs chosen | Model | Learned ranker | Model − ranker | Model − random | |
 |:--|--:|--:|--:|--:|:--|
+| Gemini Hydrogen, high effort | **45.1%** | 23.9% | **+21.2** (+15.2, +27.3) | +27.6 (+22.8, +32.6) | go |
 | Gemini Helium, low effort | **36.3%** | 21.7% | **+14.6** (+8.6, +20.3) | +22.3 (+17.6, +26.8) | go |
 | `devstral-small-2:24b` (Mistral) | 15.4% | 16.7% | −1.3 (−6.7, +4.2) | +4.0 (−0.3, +8.7) | stop |
 | `llama3.1:8b` (Meta) | 17.9% | 20.9% | −3.0 (−7.9, +2.1) | +2.3 (−2.4, +7.2) | stop |
 
+- **A second strong model wins too,** in both repositories: scrapy +28.6 (+21.2, +36.2), fzf +13.9 (+3.9, +23.8). On commits from April 2026 on it
+  leads by +24.9 (+18.2, +31.7); we have not checked its training cutoff, so that split does not rule out memory. It wrote 3,703 output tokens per commit.
+  Both strong models are from one company.
 - **Less thinking still wins.** At low effort Gemini wrote 633 output tokens per commit instead of 4,871 and kept most of its lead: +19.5
   (+12.8, +25.8) on commits after its cutoff. By repository: scrapy +23.3 (+15.5, +30.7), fzf +6.0 (−2.9, +14.5), so fzf alone does not show it.
 - **None of the four local models beat the ranker,** 7B to 24B, from three companies (one a community build). Neither Devstral nor Llama is shown to beat random picks.
@@ -139,7 +141,7 @@ of list add 12 points. Whether a model still chooses well from the longer list h
   was asked again for the first. Each score uses the reply to the list it was scored on, so the figures stand. Fixed since: 20 builds
   of every commit now agree to the last bit (`cargo run --release --bin repeat -- <repo> data/commits.txt 520 20`). A rerun may
   list those two commits in a slightly different order from the recorded one.
-- Two repositories, so no resampling by repository. One strong model at two effort levels, one run per model, one round of requests.
+- Two repositories, so no resampling by repository. Two strong models, both from Google and one at two effort levels, one run per model, one round of requests.
 - The learned and graph rankers never see the issue. BM25 does. A task-aware ranker (`--task`) was not compared.
 - Context tokens leave out the cost of deciding: Gemini wrote 4,871 tokens per commit, mostly thinking, in 15.8 seconds.
   Its 15,777 input tokens include about 13,000 of `agy`'s own instructions.
