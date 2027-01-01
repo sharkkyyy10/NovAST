@@ -1,10 +1,12 @@
-"""Give each context to the writer, apply its edits, run the tests. solve.py [threads] [commit prefixes]. Safe to run again."""
-import hashlib, json, re, subprocess, sys, tempfile, threading, time
+"""Give each context to the writer, apply its edits, run the tests. solve.py [threads] [commit prefixes]. Safe to run again.
+With SIX=1 in the environment: the sixth run (12 more repositories, pull and push only)."""
+import hashlib, json, os, re, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from sandbox import *
 
 MODEL = "gemini-helium-high"
+SIX = bool(os.environ.get("SIX"))
 NOVAST = HERE.parents[1] / "target/release/novast"
 CACHE = HERE / "cache/solve"
 PROTOCOL = subprocess.run([str(NOVAST), "protocol"], capture_output=True, text=True, check=True).stdout
@@ -97,21 +99,35 @@ if __name__ == "__main__":
     CACHE.mkdir(parents=True, exist_ok=True)
     threads = int(sys.argv[1]) if len(sys.argv) > 1 else 4
     ctx = {}
-    for f in (HERE / "cache").glob("contexts-*.jsonl"):
+    for f in (HERE / ("cache/six" if SIX else "cache")).glob("contexts-*.jsonl"):
         for l in open(f):
             x = json.loads(l); ctx[x["commit"]] = x
     todo = []
-    for v in json.loads((HERE / "data/solve.json").read_text()):
+    for v in json.loads((HERE / ("data/solve6.json" if SIX else "data/solve.json")).read_text()):
         if v.get("why") or (sys.argv[2:] and not v["commit"].startswith(tuple(sys.argv[2:]))):
             continue
         v["diff"] = test_diff(v["repo"], v["commit"])
         if len(v["diff"]) <= 24000:
-            todo += [(v, ctx[v["commit"]], a) for a in ("pull", "push", "ranker")]
+            todo += [(v, ctx[v["commit"]], a) for a in (("pull", "push") if SIX else ("pull", "push", "ranker"))]
     todo.sort(key=lambda j: j[2] == "ranker")  # the main comparison first
+    if SIX:  # repositories take turns; both contexts of a commit together
+        seen = {}
+        turn = {}
+        for v, _, a in todo:
+            if v["commit"] not in turn:
+                turn[v["commit"]] = seen[v["repo"]] = seen.get(v["repo"], -1) + 1
+        todo.sort(key=lambda j: turn[j[0]["commit"]])
     print(len(todo) // 3, "commits", flush=True)
     def safe(j):
+        done = HERE / f"cache/six/verdicts/{j[0]['commit']}-{j[2]}.json"
+        if SIX and done.exists():
+            return json.loads(done.read_text())
         try:
-            r = one(j); print(r["commit"][:9], r["arm"], "solved" if r["solved"] else "no", flush=True); return r
+            r = one(j)
+            if SIX:  # a pause must not mean testing everything again
+                done.parent.mkdir(exist_ok=True)
+                done.write_text(json.dumps(r))
+            print(r["commit"][:9], r["arm"], "solved" if r["solved"] else "no", flush=True); return r
         except RuntimeError as e:
             return {"commit": j[0]["commit"], "arm": j[2], "missing": str(e)[:400]}
     with ThreadPoolExecutor(threads) as ex:
@@ -121,7 +137,7 @@ if __name__ == "__main__":
         print(len(miss), "missing; run again to resume.", next((m["missing"] for m in miss if m["missing"] != "stopped"), ""))
         sys.exit(3)
     if not sys.argv[2:]:
-        out = HERE / "results/solve"; out.mkdir(exist_ok=True)
+        out = HERE / ("results/solve6" if SIX else "results/solve"); out.mkdir(exist_ok=True)
         (out / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows).replace(str(Path.home()) + "/", "~/"))
     else:
         for r in rows: print(json.dumps(r)[:1500])

@@ -462,11 +462,22 @@ fn main() -> Result<()> {
             .unwrap_or(false)
     });
     eprintln!("{} with a reachable need", cases.len());
+    // `reach`: no model, only which commits pose a choice, newest first.
+    if model == "reach" {
+        cases.sort_by_key(|c| c.position);
+        let rows: Vec<Value> =
+            cases.iter().map(|c| json!({"commit": c.commit, "date": tasks[&c.commit]["date"], "position": c.position})).collect();
+        std::fs::write(out, serde_json::to_string_pretty(&rows)? + "\n")?;
+        return Ok(());
+    }
     let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
     let n = cases.len();
     let ranked: Vec<Vec<Def>> = cases.par_iter().map(|c| bm25(c, &task(c))).collect();
     // Fetch replies a few at a time; the loop below then reads them from the cache.
-    let control = |i: usize| i.is_multiple_of(4) && (model.contains("helium-high") || model.contains("qwen3.5"));
+    let control = |i: usize| {
+        i.is_multiple_of(4) && a.get(7).is_none() && // any seventh argument: no wrong-issue control
+         (model.contains("helium-high") || model.contains("qwen3.5"))
+    };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(if model.starts_with("ollama") { 1 } else { 4 }).build()?;
     let failed: Vec<String> = pool.install(|| {
         (0..n)

@@ -188,3 +188,14 @@ not independent of the result that prompted this run; each repository; and model
 
 **One look.** Results by context are compared once, when every run is in. No repository or commit is added or dropped after the first written change,
 except for a fault of the test tool, which is then reported.
+
+**Set up on 1 January, before the first model call.** The rules above gave, in star order, CowAgent, manim, maigret, black, poetry and gpt-researcher
+(Python), and caddy, memos, bubbletea, Xray-core, compose and ntfy (Go), 10 commits each: 120. The commits tried, kept and passed over are in
+`data/solve6.json`. Faults of our own setup were found by reading the logs of rejected commits, and repaired before choosing:
+- older commits of manim, poetry, maigret and gpt-researcher need packages that their newest versions have dropped;
+- older commits of black need pytest 8, and its formatting tests are example files read by `tests/test_format.py`, which is now run when one changes;
+- ntfy embeds two files that its Makefile creates empty before testing.
+
+Every test run, in all repositories, is now limited to 8 GB of memory: one caddy commit repairs a loop that fills it, and testing the code before that
+commit brought the machine down. Two recorded commits of the fourth run were checked again and gave the same result with the changed script.
+Here the wrong-issue control is left out, and a verdict, once reached, is kept and not tested again after a pause.

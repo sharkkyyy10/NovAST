@@ -26,17 +26,18 @@ def one(a):
         r["why"] = "no test goes from fail to pass"; r["log"] = runs[0][1][-600:]
     return r
 
-jobs = []
-for repo in ("scrapy__scrapy", "junegunn__fzf"):
-    for l in open(f"results/gemini/{repo}.jsonl"):
-        x = json.loads(l)
-        if x["method"] == "model":
-            jobs.append((repo, x["commit"]))
-if len(sys.argv) > 1:
-    jobs = [j for j in jobs if j[1].startswith(tuple(sys.argv[1:]))]
-with ThreadPoolExecutor(5) as ex:
-    rows = list(ex.map(one, jobs))
-out = "data/solve.json" if len(sys.argv) == 1 else "/dev/stdout"
-Path(out).write_text(json.dumps(rows, indent=1))
-good = [r for r in rows if not r.get("why")]
-print({k: sum(r["repo"] == k for r in good) for k in ("scrapy__scrapy", "junegunn__fzf")}, "of", len(rows), file=sys.stderr)
+if __name__ == "__main__":
+    jobs = []
+    for repo in ("scrapy__scrapy", "junegunn__fzf"):
+        for l in open(f"results/gemini/{repo}.jsonl"):
+            x = json.loads(l)
+            if x["method"] == "model":
+                jobs.append((repo, x["commit"]))
+    if len(sys.argv) > 1:
+        jobs = [j for j in jobs if j[1].startswith(tuple(sys.argv[1:]))]
+    with ThreadPoolExecutor(5) as ex:
+        rows = list(ex.map(one, jobs))
+    out = "data/solve.json" if len(sys.argv) == 1 else "/dev/stdout"
+    Path(out).write_text(json.dumps(rows, indent=1))
+    good = [r for r in rows if not r.get("why")]
+    print({k: sum(r["repo"] == k for r in good) for k in ("scrapy__scrapy", "junegunn__fzf")}, "of", len(rows), file=sys.stderr)

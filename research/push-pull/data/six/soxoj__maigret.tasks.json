@@ -1,0 +1,72 @@
+{
+ "6e46d11771071818f054ac61e2377808fdc99886": {
+  "date": "2027-01-01",
+  "subject": "Read a PHP fatal error page as an error, not an account (#4055)",
+  "issue": 4014,
+  "title": "[Maigret bot] False-positive site probe: 1yzy.com",
+  "body": "The Telegram Maigret bot auto-probe reported **CLAIMED** for site `1yzy.com` on three random usernames.\n\n**Suggested action:** Review the **`CONTRIBUTING.md`** file in this repository (playbook for fixing and adding site checks), then update this check accordingly.\n\n**What the probe saw** (from the bot's datacenter address):\n\n- `gpgnnhskgls` → Claimed, HTTP 200, https://1yzy.com/index.php?subaction=userinfo&user=gpgnnhskgls\n- `kmtqphrdhnomma` → Claimed, HTTP 200, https://1yzy.com/index.php?subaction=userinfo&user=kmtqphrdhnomma\n- `ooefxeeplpyux` → Claimed, HTTP 200, https://1yzy.com/index.php?subaction=userinfo&user=ooefxeeplpyux\n- Refetch of the last URL: <fetch error: ConnectError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1001)>"
+ },
+ "e12bf06b3e0563aa998c4fde258b2e482027ef89": {
+  "date": "2026-12-31",
+  "subject": "Stop the AI spinner when the analysis is cancelled (#4037)",
+  "issue": 4036,
+  "title": "Ctrl+C during the AI analysis leaves the spinner running",
+  "body": "**To reproduce:**\r\nRun with `--ai` and press Ctrl+C while the answer is streaming.\r\n\r\n**What happens:**\r\nThe spinner thread keeps writing and the \"Analysing the data with AI...\" line is not cleared.\r\n\r\n**Cause:**\r\nThe cleanup catches `Exception`, which does not include `asyncio.CancelledError`.\r\n\r\n**What I expected:**\r\nThe spinner stops and the line is cleared.\r\n\r\n**AI use:**\r\nI used Github Copilot (GPT and Claude) to find and reproduce it."
+ },
+ "b176611fde9d9f141511f01a9bd33b38be2d1e0f": {
+  "date": "2026-12-31",
+  "subject": "Don't report a URL database as saved (#4035)",
+  "issue": 4034,
+  "title": "\"Database was successfully updated\" is printed when --db is a URL",
+  "body": "When `--db` is a URL, maigret says the database was updated, but nothing is saved.\r\n\r\n**Cause:**\r\n`save_to_file` returns without writing for a URL, and `save_db_safely` then returns True. The same happens to a site added with `--submit`: it is dropped with no warning.\r\n\r\n**What I expected:**\r\nA message saying the database was not saved.\r\n\r\n**AI use:**\r\nI used Github Copilot (GPT and Claude) to find and reproduce it."
+ },
+ "e8ce9b264a671068b3f9c9bc21275a48b52c754e": {
+  "date": "2026-12-31",
+  "subject": "Fix progress bar crash when stdout cannot encode it (#4027)",
+  "issue": 4026,
+  "title": "Windows: search crashes with UnicodeEncodeError when output is redirected",
+  "body": "On Windows, a search with redirected or piped output crashes in the progress bar.\r\n\r\n**To reproduce:**\r\nRun `maigret alice > out.txt` in a console without `PYTHONIOENCODING` or `PYTHONUTF8` set.\r\n\r\n**What happens:**\r\nIt exits 1 with `UnicodeEncodeError: 'charmap' codec can't encode characters`. With `--no-progressbar` the same run works.\r\n\r\n**What I expected:**\r\nThe search finishes and writes its reports.\r\n\r\nI reproduced it offline with a small stubbed database, on main (c1d4ebf). This is the same kind of crash as #3050, in the one place it was not fixed.\r\n\r\n**AI use:**\r\nI used Github Copilot (GPT and Claude) to find and reproduce it."
+ },
+ "9d12f47039c9dbb94e6d33d95d794b600cd3efd3": {
+  "date": "2026-12-30",
+  "subject": "Treat SiteGround sgcaptcha challenges as bot protection errors (#3915)",
+  "issue": 3911,
+  "title": "[Maigret bot] False-positive site probe: zalicz.net",
+  "body": "The Telegram Maigret bot auto-probe reported **CLAIMED** for site `zalicz.net` on three random usernames.\n\n**Suggested action:** Review the **`CONTRIBUTING.md`** file in this repository (playbook for fixing and adding site checks), then update this check accordingly.\n\n**What the probe saw** (from the bot's datacenter address):\n\n- `vpyaundsnw` → Claimed, HTTP 200, https://zalicz.net/user/vpyaundsnw\n- `ttlagkijpvun` → Claimed, HTTP 200, https://zalicz.net/user/ttlagkijpvun\n- `ijavxfdhmlqvzc` → Claimed, HTTP 200, https://zalicz.net/user/ijavxfdhmlqvzc\n- Refetch of the last URL: HTTP 200 len=430"
+ },
+ "4dd071fb46d2c56105660cdcc18a976c039e8975": {
+  "date": "2026-12-23",
+  "subject": "Skip DNS domain checks when --proxy is set (#3839) (#3841)",
+  "issue": 3839,
+  "title": "--with-domains looks up domains directly even when --proxy is set",
+  "body": "With `--proxy` you'd expect every request to go through the proxy. The DNS checks turned on by `--with-domains` don't: they ask your system resolver directly, so your DNS server sees every `username.com` you look up.\n\nTo reproduce on Linux, run this with any proxy:\n\n```\nstrace -f -e trace=connect maigret alice --site \"{username}.com\" --with-domains --proxy http://127.0.0.1:8080\n```\n\nThere is a connection to port 53 and none to the proxy.\n\nIt comes from `dns_checker()` in `maigret/checking.py`, which creates `AiodnsDomainResolver` without looking at `proxy`. An HTTP proxy can't carry these lookups, so switching to another resolver won't help. When both options are set, Maigret should skip the DNS checks and print one warning at the start of the run. Without `--proxy` nothing should change.\n\nA good PR has a test that no DNS lookup happens when a proxy is set, and one line about this in `docs/source/command-line-options.rst` and `docs/source/faq.rst`. Resolving through SOCKS or a new option is out of scope here. #3725 changes the same area, so please check it first.\n"
+ },
+ "5ce1ce33da3a10fa7a77b99ac2210cb2c9271c91": {
+  "date": "2026-12-23",
+  "subject": "Report Parklogic-parked domains as errors instead of found accounts (#3849)",
+  "issue": 3848,
+  "title": "[Maigret bot] False-positive site probe: realbitcoin.cash",
+  "body": "The Telegram Maigret bot auto-probe reported **CLAIMED** for site `realbitcoin.cash` on three random usernames.\n\n**Suggested action:** Review the **`CONTRIBUTING.md`** file in this repository (playbook for fixing and adding site checks), then update this check accordingly.\n\n**What the probe saw** (from the bot's datacenter address):\n\n- `vipvjnkztsaq` → Claimed, HTTP 200, https://realbitcoin.cash/u/vipvjnkztsaq\n- `dwglgdoqmbtlr` → Claimed, HTTP 200, https://realbitcoin.cash/u/dwglgdoqmbtlr\n- `owvsadlpbmgfu` → Claimed, HTTP 200, https://realbitcoin.cash/u/owvsadlpbmgfu\n- Refetch of the last URL: <fetch error: ConnectError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1001)>"
+ },
+ "1e2ddabc3125e430efc9af3e9b13deba5d49dfaf": {
+  "date": "2026-12-19",
+  "subject": "Route activation requests through the scan's proxy (#3696)",
+  "issue": 3323,
+  "title": "Propagate configured proxy routing through activation requests and prevent direct fallback",
+  "body": "## Checklist\n\n- [x] I'm reporting a bug in Maigret functionality\n- [x] I've checked for similar bug reports including closed ones\n- [x] I've checked for pull requests that attempt to fix this bug\n\n## Description\n\n**Version:** Verified against `maigret==0.6.6`. Source inspection of the current `main` branch also shows the missing proxy forwarding and independent activation sessions described below.\n\n**Usage:** Embedded Python API with an explicitly configured scan proxy.\n\nPassing `proxy=` to `maigret()` does not consistently route all scan-related HTTP requests through that proxy. Profile checks use the configured checker, but several activation methods create independent HTTP sessions without receiving its proxy configuration.\n\nThis allows activation requests to bypass the selected proxy, exposing the caller’s network address or using a different environment-configured proxy. It can also obtain IP-bound tokens or cookies through a different exit IP than the subsequent profile check.\n\n### Related issues and pull requests\n\nI searched open and closed issues, plus open, closed, and merged pull requests, in upstream `soxoj/maigret`. The linked fork, `ssssssss-wq/maigret`, has issues disabled and no pull requests.\n\nThis activation-routing gap was previously noted under “Related paths, same class” in [#3108](https://github.com/soxoj/maigret/issues/3108). That issue was closed by the database-download proxy fix in [#3109](https://github.com/soxoj/maigret/pull/3109), which explicitly left `activation.py` untouched.\n\nOther related changes:\n\n- [#2765 — Fix async activation retry handling](https://github.com/soxoj/maigret/pull/2765): makes activation asynchronous, but does not forward the proxy.\n- [#2648 — Apply --proxy to CurlCffiChecker](https://github.com/soxoj/maigret/pull/2648): addresses proxy forwarding for curl profile checks.\n- [#2966 — Fix SOCKS5 proxy scheme mismatch between the two HTTP transports](https://github.com/soxoj/maigret/pull/2966): provides normalization infrastructure, but does not update activation.\n- [#2954 — Retry transient network/proxy errors in site checkers](https://github.com/soxoj/maigret/pull/2954): addresses checker transport failures, not activation routing.\n\nI did not find a dedicated issue or complete fix for propagation of the effective checker route into activation requests.\n\n### How to reproduce\n\nRun an API scan with an explicit proxy against a site whose profile response triggers activation:\n\n```python\nresults = await maigret(\n    username,\n    site_dict,\n    logger,\n    proxy=\"http://127.0.0.1:8080\",\n)\n```\n\nReproduction conditions:\n\n1. The selected site has an activation method and activation markers.\n2. The initial profile response contains one of those markers.\n3. The activation method needs to make a network request. For OnlyFans, cookie initialization must be needed.\n4. Observe requests at the configured proxy and outbound connections from the Maigret process.\n\nWith environment proxy variables unset, the activat"
+ },
+ "518265a49ea9335bbad5e8f0b46154f31694282d": {
+  "date": "2026-11-29",
+  "subject": "Require a CSRF token on web UI POST routes (#3556)",
+  "issue": 3545,
+  "title": "Web UI accepts POSTs from any website, so a page you visit can change your proxy",
+  "body": "The web interface (`maigret --web`) has no CSRF protection. Any website open in the same browser can submit a form to `http://127.0.0.1:5000/settings`, and the server saves it.\n\nWhat makes it bad is what `/settings` saves. `parse_settings_form` in `maigret/web/app.py` takes `proxy`, `tor_proxy` and `i2p_proxy` straight from the form, `save_settings` writes them to `web_settings.json`, and every later search uses them. So a page can quietly route all your future searches through a proxy it controls and see every username you look up. Nothing on screen tells you.\n\nTo reproduce:\n\n1. Run `maigret --web`.\n2. Open a local HTML file with this, in the same browser:\n\n```html\n<form method=\"POST\" action=\"http://127.0.0.1:5000/settings\">\n  <input name=\"proxy\" value=\"http://attacker.example:8080\">\n  <input name=\"timeout\" value=\"30\">\n</form>\n<script>document.forms[0].submit()</script>\n```\n\n3. Look at `web_settings.json`: `proxy` is now the attacker's.\n\nThe other POST routes (`/live`, `/search`, `/api/scan`, `/api/scan/<job_id>/stop`) have the same gap with less damage: someone else can start or stop your scans.\n\nWhat we'd like:\n\n- A per-session token made with `secrets.token_urlsafe()`, kept in the Flask `session` (`app.secret_key` is already set), rendered as a hidden field in the forms in `base.html` and `index.html`.\n- One `@app.before_request` check that rejects a POST without a matching token with 400, not a copy in every handler.\n- `stopScan()` in `live.html` sends the token in a header.\n- Tests in `tests/test_web.py` (there's a `client` fixture already): a POST without the token is rejected and leaves `web_settings.json` alone, the same POST with the token still works.\n\nWhat we don't want: Flask-WTF or another dependency, this is about twenty lines. And no check based only on `Referer` or `Origin`, browsers and privacy extensions strip them.\n"
+ },
+ "eaf820666d15bfd545129f3223e2261c27191e74": {
+  "date": "2026-10-10",
+  "subject": "Improve graph visualization and readability (#2947)",
+  "issue": 2510,
+  "title": "Suggestion: Improve Graph",
+  "body": "\n### Discussed in https://github.com/soxoj/maigret/discussions/1976\n\n<div type='discussions-op-text'>\n\n<sup>Originally posted by **overcuriousity** December 16, 2024</sup>\nI suggest improving\r\n- visual appearance (dark)\r\n- visible information\r\n- node linking\r\nin the graph view, requiring adjustments to class MaigretGraph.\r\n\r\nThis would benefit the default visualization in the web interface.</div>"
+ }
+}
