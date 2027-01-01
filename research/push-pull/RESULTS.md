@@ -4,8 +4,10 @@
 almost twice as many of the needed definitions as the learned ranker, and kept most of that lead when it thought less. None of four
 local models (7B to 24B) beat the ranker.
 
-**Still running:** whether the resulting change passes the tests (fourth run in the protocol), and Gemini Hydrogen (fifth run).
-No result of either is reported here yet.
+**But no gain in working code is shown.** When the same model then wrote the change, it passed the commit's tests 48.8% of the time with the code
+it had asked for and 54.8% with NovAST's packed push at about the same tokens: −6.0 points (−15.5, +3.6), 84 commits.
+
+**Still running:** Gemini Hydrogen (fifth run). No result of it is reported here yet.
 
 Rules and every change to them are in [PROTOCOL.md](PROTOCOL.md).
 
@@ -72,6 +74,31 @@ The intervals still allow a difference of about 5 points either way, so this is 
 unknown, so the date split cannot rule memory in or out. Nor can this say whether size, thinking or the changed weights
 separate it from Gemini.
 
+## Fourth run: do the changes work?
+
+Gemini Helium (high) gets the issue, the commit's tests and one of three contexts, and writes the change. Solved means the commit's failing
+tests pass and nothing that passed before breaks. 84 commits (62 scrapy, 22 fzf), 252 runs, 31 December and 1 January.
+
+| | Solved | scrapy | fzf | Edits applied | Context tokens |
+|:--|--:|--:|--:|--:|--:|
+| Pull, Gemini's own choices | 48.8% (41) | 46.8% | 54.5% | 96.4% | 3,804 |
+| **Push, packed** | **54.8% (46)** | 54.8% | 54.5% | 94.0% | 3,716 |
+| Pull, learned ranker's choices | 45.2% (38) | 45.2% | 45.5% | 95.2% | 3,804 |
+
+| Difference in points | All 84 | Solved by only one of the two | McNemar p |
+|:--|--:|--:|--:|
+| **Pull − push (primary)** | **−6.0** (−15.5, +3.6) | 7 and 12 | 0.36 |
+| Pull − ranker | +3.6 (−6.0, +13.1) | 11 and 8 | 0.65 |
+| Ranker − push | −9.5 (−19.0, +0.0) | 4 and 12 | 0.08 |
+
+- **Reading, by the rule set beforehand: no difference shown.** The interval allows push to be up to 15 points better, or pull up to 4.
+- **Choosing better did not show up as more working code.** Gemini picks far more of the needed definitions than the ranker, yet its lead here is
+  small and uncertain. Packed push shows more of the needed definitions in some form, which may matter as much; this run cannot tell.
+- **Most commits do not separate the contexts.** 30 were solved with all three and 27 with none.
+- **The correction did not change it.** On the 79 commits before five were added back (see the protocol): pull 49.4%, push 55.7%, −6.3 (−16.5, +3.8).
+- **The tests are steady.** Rerun on the same saved replies, 157 of 158 pull and push verdicts were the same. No run hit the test-runner crash.
+- **Pull also costs a question first,** which is not in these token counts.
+
 ## Fifth run: other models
 
 Same 140 commits, list, measure and rule, run 31 December. No wrong-issue control. The ranker's column differs by model because it is
@@ -118,7 +145,8 @@ of list add 12 points. Whether a model still chooses well from the longer list h
   Its 15,777 input tokens include about 13,000 of `agy`'s own instructions.
 - Uses that need type inference are not counted, so needs reached through `obj.method()` are under-represented.
 - The resolver was checked by reading samples, not by two people as the plan asks.
-- Choosing the right definitions is not the same as a passing change. That is the next test.
+- The working-code test has one writer and one answer per context, and only tests the commits' authors wrote. The writer sees those tests, which
+  an agent usually would not. 84 commits can only show large differences.
 
 ## Rerun
 

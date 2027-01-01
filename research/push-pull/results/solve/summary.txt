@@ -1,0 +1,18 @@
+commits 84 {'scrapy__scrapy': 62, 'junegunn__fzf': 22} multi-turn replies 0
+          solved   scrapy      fzf  applied first try  context   output  seconds
+pull       48.8%    46.8%    54.5%    96.4%     92.9%     3804    24305     74.9
+push       54.8%    54.8%    54.5%    94.0%     92.9%     3716    24519     75.3
+ranker     45.2%    45.2%    45.5%    95.2%     84.5%     3804    26466     80.5
+pull   − push   all      -6.0 [-15.5, +3.6]   only pull 7, only push 12, p = 0.359
+pull   − push   scrapy   -8.1 [-19.4, +3.2]   only pull 5, only push 10, p = 0.302
+pull   − push   fzf      +0.0 [-18.2, +18.2]   only pull 2, only push 2, p = 1.000
+pull   − ranker all      +3.6 [-6.0, +13.1]   only pull 11, only ranker 8, p = 0.648
+pull   − ranker scrapy   +1.6 [-11.3, +12.9]   only pull 8, only ranker 7, p = 1.000
+pull   − ranker fzf      +9.1 [-9.1, +27.3]   only pull 3, only ranker 1, p = 0.625
+ranker − push   all      -9.5 [-19.0, +0.0]   only ranker 4, only push 12, p = 0.077
+ranker − push   scrapy   -9.7 [-21.0, +0.0]   only ranker 3, only push 9, p = 0.146
+ranker − push   fzf      -9.1 [-27.3, +9.1]   only ranker 1, only push 3, p = 0.625
+solved by every context 30  by none 27
+why not: {'pull': {'solved': 41, 'tests still fail': 31, 'broke a test': 9, 'edits rejected': 3}, 'push': {'solved': 46, 'tests still fail': 25, 'broke a test': 8, 'edits rejected': 5}, 'ranker': {'solved': 38, 'tests still fail': 34, 'edits rejected': 4, 'broke a test': 8}}
+
+READING: no difference shown

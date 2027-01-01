@@ -122,6 +122,6 @@ if __name__ == "__main__":
         sys.exit(3)
     if not sys.argv[2:]:
         out = HERE / "results/solve"; out.mkdir(exist_ok=True)
-        (out / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (out / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows).replace(str(Path.home()) + "/", "~/"))
     else:
         for r in rows: print(json.dumps(r)[:1500])
