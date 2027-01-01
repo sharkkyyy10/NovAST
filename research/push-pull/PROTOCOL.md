@@ -158,3 +158,33 @@ a stop would not show that pull needs Gemini, only that this model is not enough
 `llama3.1:8b` (Meta, open weights), run locally in the same way with a 12,288-token window. Its training data ends in December 2023, so every
 commit it is tested on after that date is new to it. Expected result: a stop, like the two other small local models. It is here to show whether small
 models fail in general or only the two Qwen models do, and it does not count towards the claim that pull works.
+
+## Sixth run: more repositories. Written on 1 January 2027, after the fourth run's result and before any test or model run on these repositories
+
+The fourth run showed no difference between pull and push (−6.0, −15.5 to +3.6) on two repositories. Does that hold elsewhere?
+
+**Repositories.** `extend.py` goes on down the same two star lists, with the same rules for licence, size, age and kind, and counts commits that are
+linked to an issue, change source and test files, and are dated April 2026 or later, so newer than the writer's published knowledge cutoff. What it
+found is in `data/extend.tsv`; that count was known when this was written. In star order, a repository is taken when it has at least 25 such commits
+and at least 8 that pass every check below, until there are six Python and six Go ones. Those passed over are listed with the reason.
+
+**Commits.** Newest first within the 520 newest the replay accepts, up to 10 per repository, that
+1. have a needed definition on the 1,000-token list that is not in the base, as in the second round;
+2. have at least one test that fails twice before and passes twice after the real change, as in the fourth run, with the repository's tests run offline;
+3. have a test diff of at most 24,000 characters.
+One environment is built per repository. A test that cannot run offline or in it counts for nothing. A crash of the test tool itself is
+looked into and repaired before the commit is left out, which the fourth run got wrong at first.
+
+**Runs.** As the fourth run: `gemini-helium-high` chooses from the list, then writes the change from its own choices (pull) or from packed push at the
+same token count; same prompts, same one retry, same scoring. The ranker's context is left out to save quota. Repositories take turns, so that a pause
+does not leave some of them out. Up to 240 written changes, more than one week of the account's quota, so there will be a pause.
+
+**Primary.** Solved, pull minus push, on the new commits only; 95% interval from 10,000 resamples of commits within repository; exact McNemar test.
+Read by the fourth run's rule. **Also reported:** the same with whole repositories resampled; the same pooled with the fourth run's 84 commits, which is
+not independent of the result that prompted this run; each repository; and model minus learned ranker on the choice itself.
+
+**What it can show.** With the spread seen in the fourth run, 120 commits detect a difference of about 12 points four times out of five, and all 204 about
+9 points. "No difference shown" will again not mean "equal".
+
+**One look.** Results by context are compared once, when every run is in. No repository or commit is added or dropped after the first written change,
+except for a fault of the test tool, which is then reported.

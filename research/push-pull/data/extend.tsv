@@ -1,0 +1,100 @@
+Python	public-apis/public-apis	507787	skipped: not a tool
+Python	EbookFoundation/free-programming-books	404673	skipped: licence
+Python	vinta/awesome-python	344056	skipped: licence
+Python	TheAlgorithms/Python	227092	skipped: not a tool
+Python	521xueweihan/HelloGitHub	200153	skipped: licence
+Python	sherlock-project/sherlock	124939	seen before
+Python	swisskyrepo/PayloadsAllTheThings	84124	skipped: no issues
+Python	Z4nzu/hackingtool	83029	skipped: no issues
+Python	abi/screenshot-to-code	81981	seen before
+Python	hiyouga/LlamaFactory	76770	seen before
+Python	josephmisiti/awesome-machine-learning	75059	skipped: licence
+Python	scrapy/scrapy	66084	seen before
+Python	ultralytics/yolov5	58399	skipped: licence
+Python	Textualize/rich	58302	24 code commits, 12 linked to an issue, 4 of them with source and tests
+Python	soimort/you-get	56816	skipped: licence
+Python	psf/requests	55131	30 code commits, 7 linked to an issue, 2 of them with source and tests
+Python	microsoft/qlib	51825	skipped: not a tool
+Python	charlax/professional-programming	51748	skipped: not a tool
+Python	zhayujie/CowAgent	48668	2586 code commits, 229 linked to an issue, 185 of them with source and tests
+Python	9001/copyparty	47819	195 code commits, 28 linked to an issue, 0 of them with source and tests
+Python	ManimCommunity/manim	45303	128 code commits, 36 linked to an issue, 27 of them with source and tests
+Python	soxoj/maigret	43526	351 code commits, 64 linked to an issue, 34 of them with source and tests
+Python	faif/python-patterns	43155	skipped: licence
+Python	psf/black	42386	392 code commits, 124 linked to an issue, 111 of them with source and tests
+Python	chubin/cheat.sh	41937	1 code commits, 0 linked to an issue, 0 of them with source and tests
+Python	datalab-to/marker	41388	34 code commits, 3 linked to an issue, 2 of them with source and tests
+Python	RVC-Project/Retrieval-based-Voice-Conversion-WebUI	39897	8 code commits, 0 linked to an issue, 0 of them with source and tests
+Python	huggingface/pytorch-image-models	37381	skipped: not a tool
+Python	MetaCubeX/mihomo	37175	0 code commits, 0 linked to an issue, 0 of them with source and tests
+Python	geekcomputers/Python	35552	skipped: not a tool
+Python	facebookresearch/detectron2	35050	7 code commits, 0 linked to an issue, 0 of them with source and tests
+Python	python-poetry/poetry	34474	141 code commits, 38 linked to an issue, 33 of them with source and tests
+Python	fishaudio/fish-speech	34471	skipped: licence
+Python	0xAX/linux-insides	33856	skipped: licence
+Python	openai/openai-python	32489	423 code commits, 24 linked to an issue, 20 of them with source and tests
+Python	wilsonfreitas/awesome-quant	32007	skipped: licence
+Python	assafelovic/gpt-researcher	31435	492 code commits, 220 linked to an issue, 157 of them with source and tests
+Python	tqdm/tqdm	31403	skipped: licence
+Python	facefusion/facefusion	31382	skipped: licence
+Python	521xueweihan/GitHub520	30932	skipped: licence
+Python	trailofbits/algo	30586	skipped: licence
+Python	python-telegram-bot/python-telegram-bot	29689	skipped: licence
+Python	celery/celery	29461	skipped: licence
+Python	walter201230/Python	28949	skipped: licence
+Python	ungoogled-software/ungoogled-chromium	28638	15 code commits, 9 linked to an issue, 0 of them with source and tests
+Python	locustio/locust	28388	231 code commits, 38 linked to an issue, 27 of them with source and tests
+Python	emmabostian/developer-portfolios	28153	skipped: licence
+Python	SYSTRAN/faster-whisper	28005	16 code commits, 4 linked to an issue, 1 of them with source and tests
+Python	m-bain/whisperX	27337	10 code commits, 5 linked to an issue, 2 of them with source and tests
+Python	ranaroussi/yfinance	26327	148 code commits, 17 linked to an issue, 13 of them with source and tests
+Go	avelino/awesome-go	203355	skipped: not a tool
+Go	fatedier/frp	111387	seen before
+Go	gin-gonic/gin	89918	seen before
+Go	junegunn/fzf	85195	seen before
+Go	caddyserver/caddy	80687	442 code commits, 180 linked to an issue, 155 of them with source and tests
+Go	nektos/act	73087	41 code commits, 1 linked to an issue, 1 of them with source and tests
+Go	usememos/memos	65413	300 code commits, 48 linked to an issue, 45 of them with source and tests
+Go	wagoodman/dive	54863	1 code commits, 1 linked to an issue, 0 of them with source and tests
+Go	jesseduffield/lazydocker	53695	3 code commits, 0 linked to an issue, 0 of them with source and tests
+Go	AlistGo/alist	50601	skipped: licence
+Go	v2ray/v2ray-core	46873	0 code commits, 0 linked to an issue, 0 of them with source and tests
+Go	charmbracelet/bubbletea	46396	152 code commits, 61 linked to an issue, 51 of them with source and tests
+Go	spf13/cobra	45000	3 code commits, 1 linked to an issue, 1 of them with source and tests
+Go	XTLS/Xray-core	43838	375 code commits, 117 linked to an issue, 30 of them with source and tests
+Go	schollz/croc	41313	319 code commits, 21 linked to an issue, 21 of them with source and tests
+Go	go-gorm/gorm	40061	6 code commits, 3 linked to an issue, 1 of them with source and tests
+Go	docker/compose	39739	633 code commits, 171 linked to an issue, 129 of them with source and tests
+Go	AdguardTeam/AdGuardHome	39713	skipped: licence
+Go	binwiederhier/ntfy	36746	568 code commits, 46 linked to an issue, 36 of them with source and tests
+Go	projectdiscovery/nuclei	34187	1033 code commits, 684 linked to an issue, 557 of them with source and tests
+Go	zeromicro/go-zero	33490	123 code commits, 30 linked to an issue, 30 of them with source and tests
+Go	labstack/echo	32933	120 code commits, 29 linked to an issue, 26 of them with source and tests
+Go	beego/beego	32479	skipped: licence
+Go	gitleaks/gitleaks	32313	0 code commits, 0 linked to an issue, 0 of them with source and tests
+Go	dokku/dokku	32291	352 code commits, 212 linked to an issue, 141 of them with source and tests
+Go	chubin/wttr.in	30941	160 code commits, 11 linked to an issue, 3 of them with source and tests
+Go	helm/helm	30833	186 code commits, 58 linked to an issue, 33 of them with source and tests
+Go	GopeedLab/gopeed	30800	skipped: licence
+Go	trufflesecurity/trufflehog	30478	skipped: licence
+Go	micro-editor/micro	30180	43 code commits, 24 linked to an issue, 8 of them with source and tests
+Go	cloudreve/cloudreve	29144	skipped: licence
+Go	charmbracelet/glow	28575	10 code commits, 5 linked to an issue, 2 of them with source and tests
+Go	yeasy/docker_practice	26437	skipped: licence
+Go	openfaas/faas	26287	skipped: licence
+Go	stretchr/testify	26268	9 code commits, 4 linked to an issue, 3 of them with source and tests
+Go	go-kratos/kratos	26071	14 code commits, 6 linked to an issue, 5 of them with source and tests
+Go	asdf-vm/asdf	25799	26 code commits, 4 linked to an issue, 2 of them with source and tests
+Go	nsqio/nsq	25774	21 code commits, 12 linked to an issue, 11 of them with source and tests
+Go	gocolly/colly	25617	16 code commits, 7 linked to an issue, 3 of them with source and tests
+Go	kataras/iris	25532	skipped: not a tool
+Go	tsenart/vegeta	25271	3 code commits, 0 linked to an issue, 0 of them with source and tests
+Go	flipped-aurora/gin-vue-admin	25194	23 code commits, 3 linked to an issue, 1 of them with source and tests
+Go	go-delve/delve	24998	109 code commits, 29 linked to an issue, 20 of them with source and tests
+Go	knadh/listmonk	24936	skipped: licence
+Go	urfave/cli	24344	459 code commits, 125 linked to an issue, 76 of them with source and tests
+Go	air-verse/air	24214	skipped: licence
+Go	JanDeDobbeleer/oh-my-posh	23940	316 code commits, 70 linked to an issue, 63 of them with source and tests
+Go	jaegertracing/jaeger	23586	537 code commits, 208 linked to an issue, 182 of them with source and tests
+Go	valyala/fasthttp	23533	458 code commits, 63 linked to an issue, 51 of them with source and tests
+Go	HyNetworks/hysteria	23483	60 code commits, 12 linked to an issue, 7 of them with source and tests
