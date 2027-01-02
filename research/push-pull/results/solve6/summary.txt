@@ -1,0 +1,38 @@
+new commits 120 in 12 repositories; replies with more than one turn: 0
+failed runs whose log needs reading (tool fault or memory limit?): none
+
+       solved  applied   1st try  context   output  seconds
+pull    71.7%   100.0%     98.3%     3967    18252     56.4   86 solved
+push    59.2%    98.3%     94.2%     3821    19443     60.5   71 solved
+why not: {'pull': {'tests still fail': 30, 'solved': 86, 'broke a test': 4}, 'push': {'tests still fail': 42, 'broke a test': 5, 'solved': 71, 'edits rejected': 2}}
+both solved 65  neither 28
+
+solved, pull − push, in points
+PRIMARY: new commits      n=120  +12.5 [+5.0, +20.0]   only pull 21, only push 6, p = 0.006
+new, whole repositories   n=120  +12.5 [+2.5, +23.3]   only pull 21, only push 6, p = 0.006
+new, Python               n= 60   +0.0 [-8.3, +8.3]   only pull 4, only push 4, p = 1.000
+new, Go                   n= 60  +25.0 [+13.3, +36.7]   only pull 17, only push 2, p = 0.001
+fourth run (check: −6.0)  n= 84   -6.0 [-15.5, +3.6]   only pull 7, only push 12, p = 0.359
+pooled, not independent   n=204   +4.9 [-1.0, +10.8]   only pull 28, only push 18, p = 0.184
+pooled, whole repos       n=204   +4.9 [-2.8, +17.9]   only pull 28, only push 18, p = 0.184
+
+repository                      pull  push   model ranker
+ManimCommunity__manim              7     9   35.4%  27.1%
+XTLS__Xray-core                    8     7   53.7%  39.0%
+assafelovic__gpt-researcher        9     9   25.6%   7.7%
+binwiederhier__ntfy                7     5   47.5%  39.3%
+caddyserver__caddy                 7     2   38.8%  26.5%
+charmbracelet__bubbletea           8     5   25.0%  14.3%
+docker__compose                    8     4   45.7%  17.1%
+psf__black                         3     3   50.0%  21.4%
+python-poetry__poetry              6     5   45.5%  31.8%
+soxoj__maigret                     9     8   76.9%  38.5%
+usememos__memos                    6     6   72.0%  48.0%
+zhayujie__CowAgent                 8     8   76.9%  38.5%
+
+choice: ideal 100.0%, model 44.8%, learned 28.0%, graph 24.0%, bm25 23.5%, random 13.5%
+model − learned  +16.8 [+10.8, +23.8]   whole repositories [+12.5, +23.1]
+model − random   +31.2 [+25.1, +38.5]   whole repositories [+24.3, +40.1]
+replies with more than one turn or not valid: 0  output tokens 4903
+
+READING: pull gives more working changes

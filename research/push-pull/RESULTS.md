@@ -1,11 +1,13 @@
-# Push or pull: pilot results, 30 December 2026 to 1 January 2027
+# Push or pull: results, 30 December 2026 to 2 January 2027
 
 **Outcome: go, with a strong model.** Given the same table of contents and the same tokens, Gemini Helium chose
 almost twice as many of the needed definitions as the learned ranker, and kept most of that lead when it thought less. Gemini Hydrogen
 did as well. None of four local models (7B to 24B) beat the ranker.
 
-**But no gain in working code is shown.** When Gemini Helium then wrote the change, it passed the commit's tests 48.8% of the time with the code
-it had asked for and 54.8% with NovAST's packed push at about the same tokens: −6.0 points (−15.5, +3.6), 84 commits.
+**Working code: a gain on twelve new repositories, all of it in the Go ones.** Gemini Helium wrote each change from the code it had asked for (pull) or
+from NovAST's packed push at about the same tokens. On 120 new commits pull solved 71.7% and push 59.2%: +12.5 points (+5.0, +20.0). In the six Go
+repositories the gain was +25.0, in the six Python ones 0.0. The earlier run, on scrapy and fzf, showed no difference: −6.0 (−15.5, +3.6), 84 commits.
+All 204 together: +4.9 (−1.0, +10.8).
 
 Rules and every change to them are in [PROTOCOL.md](PROTOCOL.md).
 
@@ -122,6 +124,54 @@ given what that model spent.
 Devstral ran at its default quantisation. These are stops for these models as run here, not for every model of their size. Llama was
 added after the low-effort result was known, as the protocol says.
 
+## Sixth run: twelve more repositories
+
+Six Python and six Go repositories, 10 commits each, all dated April 2026 or later, which is after the writer's published knowledge cutoff. Repositories, commits, rules and the
+report script were fixed before the results were compared, and they were compared once, with all 240 changes in. Some single
+verdicts were seen in the progress log before the report script was written; they were not added up by context. Run 1 and 2 January.
+
+| | Solved | Python | Go | Edits applied | Context tokens |
+|:--|--:|--:|--:|--:|--:|
+| **Pull, Gemini's own choices** | **71.7% (86)** | 70.0% | 73.3% | 100.0% | 3,967 |
+| Push, packed | 59.2% (71) | 70.0% | 48.3% | 98.3% | 3,821 |
+
+| Pull − push, in points | Commits | Difference | Solved by only one (pull, push) | McNemar p |
+|:--|--:|--:|--:|--:|
+| **New commits (primary)** | 120 | **+12.5** (+5.0, +20.0) | 21 and 6 | 0.006 |
+| The same, whole repositories resampled | 120 | +12.5 (+2.5, +23.3) | | |
+| Python | 60 | +0.0 (−8.3, +8.3) | 4 and 4 | 1.00 |
+| Go | 60 | +25.0 (+13.3, +36.7) | 17 and 2 | 0.001 |
+| Pooled with the fourth run | 204 | +4.9 (−1.0, +10.8) | 28 and 18 | 0.18 |
+| Pooled, whole repositories resampled | 204 | +4.9 (−2.8, +17.9) | | |
+
+| Repository (10 commits each) | Pull solved | Push solved | Model's choice | Learned ranker's choice |
+|:--|--:|--:|--:|--:|
+| CowAgent | 8 | 8 | 76.9% | 38.5% |
+| manim | 7 | 9 | 35.4% | 27.1% |
+| maigret | 9 | 8 | 76.9% | 38.5% |
+| black | 3 | 3 | 50.0% | 21.4% |
+| poetry | 6 | 5 | 45.5% | 31.8% |
+| gpt-researcher | 9 | 9 | 25.6% | 7.7% |
+| caddy | 7 | 2 | 38.8% | 26.5% |
+| memos | 6 | 6 | 72.0% | 48.0% |
+| bubbletea | 8 | 5 | 25.0% | 14.3% |
+| Xray-core | 8 | 7 | 53.7% | 39.0% |
+| compose | 8 | 4 | 45.7% | 17.1% |
+| ntfy | 7 | 5 | 47.5% | 39.3% |
+
+- **Reading, by the rule set beforehand: pull gives more working changes** on the new commits.
+- **The gain is in Go.** Go minus Python is +25.0 (+10.0, +40.0). That split was not in the protocol, so it is a lead to test, not a finding. fzf, also Go,
+  showed no gain in the fourth run (54.5% each), and caddy and compose alone supply 9 of the 15 extra solved changes.
+- **All 204 commits together do not settle it.** The pooled interval includes zero. Pooling is also not independent: this run was started because of the fourth run's result.
+- **The choice itself holds up.** Gemini chose 44.8% of the needed definitions on the list, the learned ranker 28.0%: +16.8 (+10.8, +23.8), or
+  (+12.5, +23.1) with whole repositories resampled. It is ahead in all twelve.
+- **In full, or at all?** Pull showed more of the code to be edited in full than push (Go 43.0% against 28.7%, Python 35.2% against 28.4%) and fewer of the needed
+  definitions in any form (Go 41.1% against 53.8%, Python 51.9% against 73.2%). Both gaps favour pull more in Go, which fits the result but does not prove the cause.
+- **Pull costs more.** Choosing took 4,903 output tokens per commit, which the context tokens do not include.
+- **The tests are steady.** Rerun on the same saved replies, all 240 verdicts were the same.
+- **Failures were checked.** Every change that ended in a build or import error was replayed and its message read: all were faults of the written code. Two ntfy commits
+  need a change to a test helper that our rules do not count as a test file, so the writer was not told of it. This is the same for both contexts.
+
 ## Can the list be better?
 
 What an ideal agent could reach with a 1,000-token base, on 193 commits, no model involved (`results/list-*`):
@@ -141,18 +191,19 @@ of list add 12 points. Whether a model still chooses well from the longer list h
   was asked again for the first. Each score uses the reply to the list it was scored on, so the figures stand. Fixed since: 20 builds
   of every commit now agree to the last bit (`cargo run --release --bin repeat -- <repo> data/commits.txt 520 20`). A rerun may
   list those two commits in a slightly different order from the recorded one.
-- Two repositories, so no resampling by repository. Two strong models, both from Google and one at two effort levels, one run per model, one round of requests.
+- The choice was tested on 14 repositories with Gemini Helium, and on two with every other model. Two strong models, both from Google and one at two effort levels, one run per model, one round of requests.
 - The learned and graph rankers never see the issue. BM25 does. A task-aware ranker (`--task`) was not compared.
 - Context tokens leave out the cost of deciding: Gemini wrote 4,871 tokens per commit, mostly thinking, in 15.8 seconds.
   Its 15,777 input tokens include about 13,000 of `agy`'s own instructions.
 - Uses that need type inference are not counted, so needs reached through `obj.method()` are under-represented.
 - The resolver was checked by reading samples, not by two people as the plan asks.
 - The working-code test has one writer and one answer per context, and only tests the commits' authors wrote. The writer sees those tests, which
-  an agent usually would not. 84 commits can only show large differences.
+  an agent usually would not. Repositories were taken by stars and had to have tests that run offline. Python and Go only.
 
 ## Rerun
 
 `python3 prepare.py`, `cargo build --release`, `./round2.sh <ollama:NAME|agy:NAME> <folder>`, `python3 round2.py <folder>`.
+Sixth run: `./six.sh`, `python3 six_report.py`.
 `cargo run --release --bin audit -- <repo> <commits>` prints what the measure counts and leaves out.
 
 ## First round (old measure)
